@@ -15,6 +15,7 @@ using System.Linq.Expressions;
 using RestSharp;
 using System.Collections.Concurrent;
 using System.Threading;
+using Coflnet.Sky.SkyBazaar.Services;
 
 namespace Coflnet.Sky.SkyAuctionTracker.Services
 {
@@ -66,6 +67,7 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
         private static Prometheus.Counter aggregateCount = Prometheus.Metrics.CreateCounter("sky_bazaar_aggregation", "How many aggregations were started (should be one every 5 min)");
 
         private List<StorageQuickStatus> currentState = new List<StorageQuickStatus>();
+        private readonly LastKnownPrices lastKnownPrices = new LastKnownPrices();
         private SemaphoreSlim sessionOpenLock = new SemaphoreSlim(1);
         private SemaphoreSlim insertConcurrencyLock = new SemaphoreSlim(20);
 
@@ -172,13 +174,14 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
 
         internal async Task<IEnumerable<ItemPrice>> GetCurrentPrices(List<string> tags)
         {
+            var now = DateTime.UtcNow;
             return currentState.Select(s => new ItemPrice
             {
                 ProductId = s.ProductId,
-                BuyPrice = s.BuyPrice,
+                BuyPrice = lastKnownPrices.BuyPrice(s.ProductId, s.BuyPrice, now),
                 DailyBuyVolume = (int)(s.BuyMovingWeek / 7),
                 DailySellVolume = (int)(s.SellMovingWeek / 7),
-                SellPrice = s.SellPrice
+                SellPrice = lastKnownPrices.SellPrice(s.ProductId, s.SellPrice, now)
             });
         }
 
@@ -926,6 +929,7 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
                 if (currentState.Count == 0)
                 {
                     currentState = inserts;
+                    lastKnownPrices.Update(inserts);
                     logger.LogDebug("Initialized currentState with {Count} entries at {Incoming}.", inserts.Count, incomingTimestamp);
                     return;
                 }
@@ -934,6 +938,7 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
                 if (incomingTimestamp > currentStateTimestamp)
                 {
                     currentState = inserts;
+                    lastKnownPrices.Update(inserts);
                 }
                 else
                 {
