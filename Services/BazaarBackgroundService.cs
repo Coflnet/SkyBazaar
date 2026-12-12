@@ -40,15 +40,18 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
 
         private async Task RunMatching(CancellationToken stoppingToken)
         {
-            await orderBookService.Load().WaitAsync(stoppingToken);
+            await orderBookService.Load(stoppingToken);
             if (!orderBookService.IsReady)
                 throw new InvalidOperationException("Bazaar ledger restore failed");
 
             // The first assignment starts at the head. On restart, ignore committed backlog
             // from before this ledger was restored, just as we ignore observations during load.
             var restored = DateTime.UtcNow;
-            await Consume(config["KAFKA:CONSUMER_GROUP"] + "-matching", AutoOffsetReset.Latest, 1,
+            var recovery = orderBookService.RecoverPublications(stoppingToken);
+            var matching = Consume(config["KAFKA:CONSUMER_GROUP"] + "-matching", AutoOffsetReset.Latest, 1,
                 pulls => Match(pulls, restored), stoppingToken);
+            await recovery;
+            await matching;
         }
 
         internal async Task Match(IEnumerable<BazaarPull> pulls, DateTime restored)

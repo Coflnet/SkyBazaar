@@ -17,8 +17,47 @@ using StackExchange.Redis;
 
 namespace Coflnet.Sky.SkyAuctionTracker.Services;
 
-public class BazaarOrderPublisher([FromKeyedServices("bazaar")] IConnectionMultiplexer redis, IItemsApi items, ILogger<BazaarOrderPublisher> logger) : BackgroundService
+public class BazaarOrderPublisher([FromKeyedServices("bazaar")] IConnectionMultiplexer redis, IItemsApi items, ILogger<BazaarOrderPublisher> logger, IHostApplicationLifetime lifetime = null) : BackgroundService
 {
+    internal IConnectionMultiplexer Connection => redis;
+    internal const string Writer = "bazaar:ledger:writer:v1";
+    private readonly string token = Guid.NewGuid().ToString("N");
+    private volatile bool ownsLedger;
+    private static readonly TimeSpan Lease = TimeSpan.FromSeconds(90);
+
+    // A replacement may take over only after the previous host has stopped accepting
+    // requests and finished its last publications. An expired lease during the scan
+    // is an unclean shutdown: discard the scan and rebuild from the durable ledger.
+    internal async Task TakeOwnership(string previous, CancellationToken cancellationToken)
+    {
+        var db = redis.GetDatabase();
+        if (previous != null && !previous.StartsWith("done:"))
+        {
+            logger.LogInformation("Ledger synchronized; waiting for previous Bazaar writer to stop");
+            while (await db.StringGetAsync(Writer) == previous)
+                await Task.Delay(200, cancellationToken);
+            previous = "done:" + previous;
+        }
+        cancellationToken.ThrowIfCancellationRequested();
+        var result = await db.ScriptEvaluateAsync("""
+            if (redis.call('GET', KEYS[1]) or '') ~= ARGV[1] then return 0 end
+            redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3])
+            return 1
+            """, [Writer], [previous ?? "", token, (int)Lease.TotalSeconds]);
+        if ((int)result != 1)
+            throw new InvalidOperationException("Unclean Bazaar handoff, restarting ledger restore");
+        ownsLedger = true;
+        lifetime?.ApplicationStopped.Register(() =>
+        {
+            if (!pending.IsEmpty) return;
+            db.ScriptEvaluate("""
+                if redis.call('GET', KEYS[1]) == ARGV[1] then
+                    redis.call('SET', KEYS[1], 'done:' .. ARGV[1], 'EX', 3600)
+                end
+                """, [Writer], [token]);
+        });
+    }
+
     public const string Channel = "bazaar:orders:v1";
     public const string FillStream = "bazaar:fills:v1";
     // Save the HUD/API state and enqueue each confirmed completion with deduplication. Delivery to
@@ -54,6 +93,34 @@ public class BazaarOrderPublisher([FromKeyedServices("bazaar")] IConnectionMulti
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        var renewal = RenewOwnership(stoppingToken);
+        var retry = RetryLoop(stoppingToken);
+        await Task.WhenAny(renewal, retry).Unwrap();
+        await Task.WhenAll(renewal, retry);
+    }
+
+    private async Task RenewOwnership(CancellationToken stoppingToken)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(10));
+        var failures = 0;
+        while (await timer.WaitForNextTickAsync(stoppingToken))
+        {
+            if (!ownsLedger) continue;
+            try
+            {
+                if (!await redis.GetDatabase().LockExtendAsync(Writer, token, Lease))
+                    throw new InvalidOperationException("Lost Bazaar ledger ownership");
+                failures = 0;
+            }
+            catch (RedisException e) when (++failures < 3)
+            {
+                logger.LogWarning(e, "Retrying Bazaar writer renewal");
+            }
+        }
+    }
+
+    private async Task RetryLoop(CancellationToken stoppingToken)
     {
         using var timer = new PeriodicTimer(TimeSpan.FromSeconds(10));
         while (await timer.WaitForNextTickAsync(stoppingToken))

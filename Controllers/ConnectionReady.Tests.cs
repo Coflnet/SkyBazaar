@@ -31,6 +31,18 @@ public class ConnectionReadyTests
     }
 
     [Test]
+    public void FreshHistoryAloneCannotRouteTrafficToALoadingLedger()
+    {
+        var config = new ConfigurationBuilder().Build();
+        var history = new BazaarService(config, NullLogger<BazaarService>.Instance, Mock.Of<ISession>());
+        typeof(BazaarService).GetProperty(nameof(BazaarService.LastSuccessfullDB)).SetValue(history, DateTime.UtcNow);
+        using var services = new ServiceCollection().AddSingleton(history)
+            .AddSingleton(new OrderBookService(null, null, null, NullLogger<OrderBookService>.Instance, null))
+            .BuildServiceProvider();
+        Assert.That(((StatusCodeResult)new MigrationController(services).Ready()).StatusCode, Is.EqualTo(503));
+    }
+
+    [Test]
     public async Task BrokenConnectionFailsClosedWithoutExposingDriverDetails()
     {
         var session = new Mock<ISession>();

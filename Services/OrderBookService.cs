@@ -14,6 +14,8 @@ using Coflnet.Sky.Items.Client.Api;
 using Coflnet.Sky.SkyBazaar.Models;
 using dev;
 using Microsoft.Extensions.Logging;
+using Newtonsoft.Json;
+using StackExchange.Redis;
 
 namespace Coflnet.Sky.SkyAuctionTracker.Services;
 
@@ -37,6 +39,9 @@ public class OrderBookService
     private readonly ConcurrentDictionary<string, DateTime> marketFillTimes = new();
     private readonly BazaarOrderPublisher publisher;
     private volatile bool ordersLoaded;
+    private readonly TaskCompletionSource active = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    internal Task Active => active.Task;
+    internal DateTime RestoredAt { get; private set; }
     public virtual bool IsReady => ordersLoaded;
     private readonly ConcurrentDictionary<(string Item, string User, DateTime Time), byte> removedDuringLoad = new();
     private readonly ConcurrentDictionary<string, SemaphoreSlim> playerLocks = new();
@@ -929,12 +934,13 @@ public class OrderBookService
     /// Pages through the table. Paging state and counters live in fields so a failed page
     /// (or a retry of the whole load) resumes after the last processed page instead of rescanning.
     /// </summary>
-    private async Task<int> LoadPersistedOrders()
+    private async Task LoadPersistedOrders(Action readChanges, CancellationToken token)
     {
         const int maxPageFailures = 20;
         var failures = 0;
         while (!loadPagingFinished)
         {
+            token.ThrowIfCancellationRequested();
             (IEnumerable<OrderEntry> Rows, byte[] PagingState) page;
             try
             {
@@ -956,15 +962,82 @@ public class OrderBookService
                 await AddLoadedOrder(order);
                 loadedOrderCount++;
             }
+            readChanges();
             loadedPageCount++;
             loadPagingState = page.PagingState;
             loadPagingFinished = loadPagingState == null || loadPagingState.Length == 0;
         }
-
-        return loadedOrderCount;
     }
 
-    internal async Task Load()
+    private sealed record Snapshot(string UserId, List<OrderEntry> Orders);
+
+    // Controllers and matching cannot mutate this book until Load finishes. The serving pod
+    // publishes complete per-user snapshots, including removals and retained closed orders.
+    private async Task ReplaceRestoredOrders(string userId, List<OrderEntry> orders)
+    {
+        if (ordersByUser.TryRemove(userId, out var previous))
+            foreach (var (id, order) in previous)
+            {
+                ordersByItem[order.ItemId].TryRemove(id, out _);
+                var book = cache[order.ItemId];
+                (order.IsSell ? book.Sell : book.Buy).Remove(order);
+            }
+        foreach (var order in orders)
+            await AddLoadedOrder(order);
+    }
+
+    internal async Task Load(CancellationToken cancellationToken = default)
+    {
+        if (publisher == null)
+            await Restore(null, null, cancellationToken);
+        else
+            await RestoreWithSubscription(cancellationToken);
+        ordersLoaded = true;
+        BazaarTelemetry.Ready.Set(1);
+        removedDuringLoad.Clear();
+        active.SetResult();
+        logger.LogInformation("Bazaar matching ready after writer handoff");
+    }
+
+    // Rebuild every HUD and recover every confirmed fill through the existing deduplication
+    // script after the old writer and our own subscription have both stopped.
+    internal Task RecoverPublications(CancellationToken token) =>
+        Parallel.ForEachAsync(AllUserOrders.DistinctBy(o => o.UserId),
+            new ParallelOptions { MaxDegreeOfParallelism = LedgerConcurrency.MaxDegreeOfParallelism, CancellationToken = token },
+            async (order, _) => await PublishOrders(order));
+
+    private volatile bool handoffInterrupted;
+
+    private async Task RestoreWithSubscription(CancellationToken cancellationToken)
+    {
+        // A lost subscription creates a gap in the handoff. Fail startup and let the next
+        // process rebuild from Scylla while the previous replica continues serving.
+        var redis = publisher.Connection;
+        void Failed(object sender, ConnectionFailedEventArgs args) => handoffInterrupted = true;
+        redis.ConnectionFailed += Failed;
+        try
+        {
+            var subscriber = redis.GetSubscriber();
+            var updates = await subscriber.SubscribeAsync(RedisChannel.Literal(BazaarOrderPublisher.Channel));
+            try
+            {
+                if (!subscriber.IsConnected(RedisChannel.Literal(BazaarOrderPublisher.Channel)))
+                    throw new InvalidOperationException("Bazaar handoff subscription unavailable");
+                var previous = await redis.GetDatabase().StringGetAsync(BazaarOrderPublisher.Writer);
+                await Restore(updates, previous, cancellationToken);
+            }
+            catch
+            {
+                await updates.UnsubscribeAsync();
+                throw;
+            }
+            if (handoffInterrupted)
+                throw new InvalidOperationException("Bazaar handoff subscription interrupted");
+        }
+        finally { redis.ConnectionFailed -= Failed; }
+    }
+
+    private async Task Restore(ChannelMessageQueue updates, string previous, CancellationToken cancellationToken)
     {
         var started = Stopwatch.GetTimestamp();
         BazaarTelemetry.Ready.Set(0);
@@ -993,30 +1066,64 @@ public class OrderBookService
             );
         ArgumentNullException.ThrowIfNull(sessionContainer.Session);
         InitOrderTable(mapping);
-        for (int i = 0; i < 100; i++)
+        var changes = new Dictionary<string, List<OrderEntry>>();
+        void ReadChanges()
+        {
+            while (updates != null && updates.TryRead(out var message))
+            {
+                var snapshot = JsonConvert.DeserializeObject<Snapshot>(message.Message);
+                changes[snapshot.UserId] = snapshot.Orders;
+            }
+        }
+        for (int i = 0; ; i++)
             try
             {
-
                 await EnsureSchemaAsync();
-                var loadedOrders = await LoadPersistedOrders().ConfigureAwait(false);
-                ordersLoaded = true;
-                BazaarTelemetry.Ready.Set(1);
-                removedDuringLoad.Clear();
-                logger.LogInformation("Bazaar matching ready: loaded {OrderCount} entries for {ItemCount} items in {ElapsedMs} ms; initial publication follows", loadedOrders, cache.Count, Stopwatch.GetElapsedTime(started).TotalMilliseconds);
-
-                // After loading all orders, mark old orders as notified except for the top order
-                await MarkOldOrdersAsNotified();
-                foreach (var order in AllUserOrders.DistinctBy(o => o.UserId))
-                    await PublishOrders(order);
-
-                return;
+                await LoadPersistedOrders(ReadChanges, cancellationToken).ConfigureAwait(false);
+                break;
             }
-            catch (System.Exception e)
+            catch (System.Exception e) when (i < 99 && !cancellationToken.IsCancellationRequested)
             {
                 // Cap delay at 60 s to avoid blocking for hours on repeated Cassandra timeouts
                 var delayMs = Math.Min(10_000 * (i + 1), 60_000);
                 logger.LogError(e, "loading order book (attempt {Attempt}/100, retrying in {Delay}s)", i + 1, delayMs / 1000);
-                await Task.Delay(delayMs);
+                await Task.Delay(delayMs, cancellationToken);
             }
+
+        await MarkOldOrdersAsNotified();
+        ReadChanges();
+        var synchronized = 0;
+        async Task CatchUp()
+        {
+            while (changes.Count > 0)
+            {
+                foreach (var (user, orders) in changes)
+                    await ReplaceRestoredOrders(user, orders);
+                synchronized += changes.Count;
+                changes.Clear();
+                ReadChanges();
+            }
+        }
+        await CatchUp();
+        if (updates != null)
+        {
+            var redis = publisher.Connection;
+            if (await redis.GetDatabase().StringGetAsync(BazaarOrderPublisher.Writer) != previous
+                || handoffInterrupted || !redis.GetSubscriber().IsConnected(RedisChannel.Literal(BazaarOrderPublisher.Channel))
+                || (synchronized > 0 && (previous == null || previous.StartsWith("done:"))))
+                throw new InvalidOperationException("Bazaar writer or subscription changed during restore");
+        }
+        RestoredAt = DateTime.UtcNow;
+        if (updates != null)
+        {
+            await publisher.TakeOwnership(previous, cancellationToken);
+            // A ping on the subscription connection is a barrier for the old writer's final publications.
+            await publisher.Connection.GetSubscriber().PingAsync();
+            await updates.UnsubscribeAsync();
+            ReadChanges();
+            await CatchUp();
+        }
+        logger.LogInformation("Bazaar ledger restored: {OrderCount} entries for {ItemCount} items, {Changes} synchronized snapshots in {ElapsedMs} ms",
+            loadedOrderCount, cache.Count, synchronized, Stopwatch.GetElapsedTime(started).TotalMilliseconds);
     }
 }

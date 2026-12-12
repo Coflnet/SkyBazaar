@@ -127,6 +127,18 @@ namespace Coflnet.Sky.SkyAuctionTracker
 
             app.UseRouting();
 
+            // The readiness probe initiates retirement of the previous writer. Keep order
+            // requests pending during its drain, including direct observations and snapshots.
+            app.Use(async (context, next) =>
+            {
+                if (context.Request.Path.StartsWithSegments("/OrderBook"))
+                {
+                    var ledger = context.RequestServices.GetRequiredService<OrderBookService>();
+                    if (ledger.RestoredAt != default && !ledger.IsReady)
+                        await ledger.Active.WaitAsync(context.RequestAborted);
+                }
+                await next(context);
+            });
             app.UseAuthorization();
 
             app.UseEndpoints(endpoints =>

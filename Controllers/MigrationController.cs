@@ -2,6 +2,7 @@ using Microsoft.AspNetCore.Mvc;
 using System;
 using Coflnet.Sky.SkyAuctionTracker.Services;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Configuration;
 using System.Threading;
 using System.Threading.Tasks;
 using Cassandra;
@@ -22,11 +23,18 @@ namespace Coflnet.Sky.SkyAuctionTracker.Controllers
         [HttpGet]
         public IActionResult Ready()
         {
-            var migrationService = provider.GetService<BazaarService>();
-            if(migrationService.LastSuccessfullDB > DateTime.UtcNow - TimeSpan.FromMinutes(5))
+            var lastDatabase = provider.GetRequiredService<BazaarService>().LastSuccessfullDB;
+            if (provider.GetService<IConfiguration>()?["OLD_CASSANDRA:HOSTS"] == null)
             {
-                return Ok("success");
+                var ledger = provider.GetService<OrderBookService>();
+                if (ledger == null || ledger.RestoredAt == default)
+                    return StatusCode(503);
+                // The old pod may own all Kafka partitions until Kubernetes switches traffic.
+                if (ledger.RestoredAt > lastDatabase)
+                    lastDatabase = ledger.RestoredAt;
             }
+            if (lastDatabase > DateTime.UtcNow.AddMinutes(-5))
+                return Ok("success");
             return StatusCode(503);
         }
 

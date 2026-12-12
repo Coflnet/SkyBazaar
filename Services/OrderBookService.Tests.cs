@@ -20,13 +20,13 @@ public class OrderBookServiceTests
 {
     private class NoDbOrderBookService : OrderBookService
     {
-        public bool Ready = true;
-        public override bool IsReady => Ready;
+        public bool? Ready = true;
+        public override bool IsReady => Ready ?? base.IsReady;
         public OrderEntry LastOrder { get; private set; }
         public OrderEntry RemovedOrder { get; private set; }
         public OrderEntry UpdatedOrder { get; private set; }
-        public NoDbOrderBookService(ISessionContainer service, IMessageApi messageApi, IItemsApi itemsApi, ILogger<OrderBookService> logger) 
-            : base(service, messageApi, itemsApi, logger, null)
+        public NoDbOrderBookService(ISessionContainer service, IMessageApi messageApi, IItemsApi itemsApi, ILogger<OrderBookService> logger, BazaarOrderPublisher publisher = null)
+            : base(service, messageApi, itemsApi, logger, publisher)
         {
         }
         public List<(string UserId, int Filled, bool Created)> Published = new();
@@ -75,7 +75,11 @@ public class OrderBookServiceTests
             var (rows, next) = Pages(FetchedStates.Count, pagingState);
             return Task.FromResult((rows, next));
         }
-        public Task RunLoad() => Load();
+        public async Task RunLoad()
+        {
+            await Load();
+            await RecoverPublications(default);
+        }
     }
 
     private static OrderEntry LoadedOrder(int page, int n) => new()
@@ -105,6 +109,69 @@ public class OrderBookServiceTests
         var container = new Mock<ISessionContainer>();
         container.SetupGet(c => c.Session).Returns(new Mock<ISession>().Object);
         return new NoDbOrderBookService(container.Object, messageApiMock.Object, itemsApiMock.Object, NullLogger<OrderBookService>.Instance);
+    }
+
+    [Test]
+    public async Task ColdStartAcquiresAnEmptyWriterKeyAndRejectsAnUncleanHandoff()
+    {
+        var endpoint = Environment.GetEnvironmentVariable("BAZAAR_TEST_REDIS");
+        if (endpoint == null)
+            Assert.Ignore("Requires isolated BAZAAR_TEST_REDIS");
+        using var redis = await StackExchange.Redis.ConnectionMultiplexer.ConnectAsync(endpoint);
+        using var publisher = new BazaarOrderPublisher(redis, itemsApiMock.Object, NullLogger<BazaarOrderPublisher>.Instance);
+        var db = redis.GetDatabase();
+        await db.KeyDeleteAsync(BazaarOrderPublisher.Writer);
+        Assert.ThrowsAsync<InvalidOperationException>(() => publisher.TakeOwnership("lost", default));
+        var container = new Mock<ISessionContainer>();
+        container.SetupGet(c => c.Session).Returns(new Mock<ISession>().Object);
+        var service = new NoDbOrderBookService(container.Object, messageApiMock.Object, itemsApiMock.Object,
+            NullLogger<OrderBookService>.Instance, publisher) { Ready = null };
+        await service.RunLoad().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.That(service.IsReady, Is.True);
+        Assert.That(await db.KeyTimeToLiveAsync(BazaarOrderPublisher.Writer), Is.GreaterThan(TimeSpan.FromSeconds(60)));
+    }
+
+    [Test]
+    public async Task HandoffReplaysTheLatestSnapshotBeforeReadiness()
+    {
+        var endpoint = Environment.GetEnvironmentVariable("BAZAAR_TEST_REDIS");
+        if (endpoint == null)
+            Assert.Ignore("Requires isolated BAZAAR_TEST_REDIS");
+        using var redis = await StackExchange.Redis.ConnectionMultiplexer.ConnectAsync(endpoint);
+        using var publisher = new BazaarOrderPublisher(redis, itemsApiMock.Object, NullLogger<BazaarOrderPublisher>.Instance);
+        var db = redis.GetDatabase();
+        await db.StringSetAsync(BazaarOrderPublisher.Writer, "legacy");
+        var container = new Mock<ISessionContainer>();
+        container.SetupGet(c => c.Session).Returns(new Mock<ISession>().Object);
+        var service = new NoDbOrderBookService(container.Object, messageApiMock.Object, itemsApiMock.Object,
+            NullLogger<OrderBookService>.Instance, publisher) { Ready = null };
+        var old = LoadedOrder(1, 0);
+        var added = LoadedOrder(2, 0);
+        added.UserId = old.UserId;
+        service.Pages = (call, _) =>
+        {
+            if (call == 1)
+                return ([old], State(1));
+            if (service.IsReady)
+                throw new InvalidOperationException("Accepted traffic during restore");
+            publisher.Publish(old.UserId, "p", false, () => []).GetAwaiter().GetResult();
+            publisher.Publish(old.UserId, "p", true, () => [added]).GetAwaiter().GetResult();
+            redis.GetSubscriber().Ping();
+            return ([], null);
+        };
+        var loading = service.RunLoad();
+        using var timeout = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(5));
+        while (service.RestoredAt == default) await Task.Delay(10, timeout.Token);
+        Assert.That(service.IsReady, Is.False);
+        Assert.That(service.Published, Is.Empty);
+        added.Filled = 2;
+        await publisher.Publish(old.UserId, "p", false, () => [added]);
+        await db.StringSetAsync(BazaarOrderPublisher.Writer, "done:legacy");
+        await loading.WaitAsync(timeout.Token);
+        Assert.That(service.IsReady, Is.True);
+        Assert.That(service.Published.Single().Filled, Is.EqualTo(2));
+        Assert.That(service.GetUserOrders(old.UserId).Single().PricePerUnit, Is.EqualTo(added.PricePerUnit));
+        Assert.That((await service.GetOrderBook("COAL")).Buy.Single().PricePerUnit, Is.EqualTo(added.PricePerUnit));
     }
 
     [TestCase(3)]
