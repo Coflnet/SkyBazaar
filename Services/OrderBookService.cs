@@ -19,7 +19,7 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services;
 
 public class OrderBookService
 {
-    private const int OrderBookLoadPageSize = 1024;
+    private const int OrderBookLoadPageSize = 4096;
     private static readonly TimeSpan ClosedRetention = TimeSpan.FromDays(7);
     private static readonly ParallelOptions LedgerConcurrency = new() { MaxDegreeOfParallelism = 8 };
     private readonly IMessageApi messageApi;
@@ -349,27 +349,26 @@ public class OrderBookService
     {
         if (order.Amount <= 0)
             return;
+        var previous = PrepareOrder(order, observed, observedAt);
+        if (order.UserId != null)
+            await InsertToDb(order);
+        await ApplyOrder(order, previous, observed, observedAt, publish);
+    }
+
+    // Keep the item lock from reconciliation through persistence and publication.
+    private (OrderEntry Existing, bool ClearMarketFill) PrepareOrder(OrderEntry order, bool observed, DateTime? observedAt)
+    {
         order.Timestamp = DatabaseTime(order.Timestamp);
         order.Filled = Math.Clamp(order.Filled, 0, order.Amount);
         order.IsEstimate = false; // Chat and personal order views are direct observations.
         order.FilledAt = null; // Only this service decides when an order was filled; never trust the caller.
         order.IsExpired |= order.UserId != null && order.Timestamp <= DateTime.UtcNow.AddDays(-7);
-        var book = cache.GetOrAdd(order.ItemId, _ => new());
-        var side = order.IsSell ? book.Sell : book.Buy;
-        var created = false;
-        var before = 0;
-        bool? previousEstimate = null;
-        var previousExpired = false;
+        OrderEntry existing = null;
+        var clearMarketFill = false;
         if (order.UserId != null)
         {
-            var owned = ordersByItem.GetOrAdd(order.ItemId, _ => new());
-            created = !owned.TryGetValue(OrderId(order), out var existing);
-            if (existing != null)
+            if (ordersByItem.TryGetValue(order.ItemId, out var owned) && owned.TryGetValue(OrderId(order), out existing))
             {
-                before = existing.Filled;
-                previousEstimate = existing.IsEstimate;
-                previousExpired = existing.IsExpired;
-                side.Remove(existing);
                 order.IsExpired |= existing.IsExpired;
                 order.ClosedAt = existing.ClosedAt ?? order.ClosedAt;
                 if ((!observed || existing.ClosedAt.HasValue) && existing.Claimed.HasValue)
@@ -390,22 +389,36 @@ public class OrderBookService
                     order.Filled = existing.Filled;
                     order.IsEstimate = existing.IsEstimate;
                 }
-                if (order.IsExpired || observedAt.HasValue && !newerMarketFill)
-                    marketFillTimes.TryRemove(OrderId(order), out _);
+                clearMarketFill = order.IsExpired || observedAt.HasValue && !newerMarketFill;
                 order.HasBeenNotified = existing.HasBeenNotified;
                 order.IsTopOrder = existing.IsTopOrder;
                 order.FilledAt = existing.FilledAt;
             }
-            else if (!order.IsExpired)
-            {
-                ReplaceAnonymous(side, order);
-            }
             if (order.Claimed >= order.Amount && !order.ClosedAt.HasValue)
                 order.ClosedAt = DateTime.UtcNow;
             order.Filled = Math.Max(order.Filled, order.Claimed ?? 0);
-            if (!created)
-                StampFill(order, before, observedAt ?? DateTime.UtcNow);
+            if (existing != null)
+                StampFill(order, existing.Filled, observedAt ?? DateTime.UtcNow);
             order.IsExpired |= order.ClosedAt.HasValue;
+        }
+        return (existing, clearMarketFill);
+    }
+
+    private async Task ApplyOrder(OrderEntry order, (OrderEntry Existing, bool ClearMarketFill) previous,
+        bool observed, DateTime? observedAt, bool publish)
+    {
+        var existing = previous.Existing;
+        var created = existing == null && order.UserId != null;
+        var book = cache.GetOrAdd(order.ItemId, _ => new());
+        var side = order.IsSell ? book.Sell : book.Buy;
+        if (order.UserId != null)
+        {
+            if (existing != null)
+                side.Remove(existing);
+            else if (!order.IsExpired)
+                ReplaceAnonymous(side, order);
+            if (previous.ClearMarketFill)
+                marketFillTimes.TryRemove(OrderId(order), out _);
             IndexOrder(order);
         }
         var outbidOrders = !observed && (created || order.UserId == null) && !order.IsExpired && order.Filled < order.Amount ? book.GetAllOutbidOrders(order) : new List<OrderEntry>();
@@ -413,7 +426,9 @@ public class OrderBookService
             side.Add(order);
         if (order.UserId != null)
         {
-            await InsertToDb(order);
+            var before = existing?.Filled ?? 0;
+            var previousEstimate = existing?.IsEstimate;
+            var previousExpired = existing?.IsExpired ?? false;
             if (created || before != order.Filled || previousEstimate != order.IsEstimate || previousExpired != order.IsExpired)
                 BazaarTelemetry.Transition(logger, order, before, previousEstimate, created ? "registered" : observed ? "personal_view" : "chat", observedAt ?? DateTime.UtcNow);
         }
@@ -566,12 +581,23 @@ public class OrderBookService
         return new HistoryPage(items, next != null && next.Length != 0 ? next : null);
     }
 
-    protected virtual async Task InsertToDb(OrderEntry order)
+    private CqlInsert<OrderEntry> Insert(OrderEntry order)
     {
-        // Insert writes every mapped column, nulls included (like closed_at); FilledAt is carried over by AddOrderInternal.
         var insert = orderBookTable.Insert(order);
         insert.SetTTL(60 * 60 * 24 * 7);
-        await Persist(order, "insert", () => insert.ExecuteAsync());
+        return insert;
+    }
+
+    protected virtual Task InsertToDb(OrderEntry order) =>
+        Persist(order, "insert", () => Insert(order).ExecuteAsync());
+
+    protected virtual Task InsertBatch(OrderEntry[] orders)
+    {
+        var batch = new BatchStatement().SetBatchType(BatchType.Unlogged);
+        batch.SetRoutingValues(orders[0].ItemId);
+        foreach (var order in orders)
+            batch.Add(Insert(order));
+        return Persist(orders[0], "insert", () => sessionContainer.Session.ExecuteAsync(batch));
     }
 
     public async Task BazaarPull(BazaarPull pull)
@@ -748,11 +774,31 @@ public class OrderBookService
             // Ownership comes from authenticated player state, never from item lore.
             await Parallel.ForEachAsync(observation.Orders.GroupBy(o => o.ItemId), LedgerConcurrency, async (orders, _) =>
             {
-                foreach (var order in orders)
+                var gate = itemLocks.GetOrAdd(orders.Key, _ => new(1));
+                // Keep the item available to market updates between bounded, single-partition writes.
+                foreach (var chunk in orders.Where(o => o.Amount > 0).Chunk(16))
                 {
-                    order.UserId = observation.UserId;
-                    order.PlayerName = observation.PlayerName;
-                    await AddOrder(order, observed: true, observedAt: observation.Timestamp);
+                    await gate.WaitAsync();
+                    try
+                    {
+                        foreach (var order in chunk)
+                        {
+                            order.UserId = observation.UserId;
+                            order.PlayerName = observation.PlayerName;
+                        }
+                        // The storage key omits the side and truncates timestamps to milliseconds.
+                        if (chunk.Length == 1 || chunk.DistinctBy(o => DatabaseTime(o.Timestamp)).Count() != chunk.Length)
+                        {
+                            foreach (var order in chunk)
+                                await AddOrderInternal(order, true, observation.Timestamp);
+                            continue;
+                        }
+                        var previous = chunk.Select(order => PrepareOrder(order, true, observation.Timestamp)).ToArray();
+                        await InsertBatch(chunk);
+                        for (var i = 0; i < chunk.Length; i++)
+                            await ApplyOrder(chunk[i], previous[i], true, observation.Timestamp, true);
+                    }
+                    finally { gate.Release(); }
                 }
             });
             var present = observation.Orders.Select(OrderId).ToHashSet();

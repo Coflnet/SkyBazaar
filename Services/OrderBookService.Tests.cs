@@ -37,6 +37,13 @@ public class OrderBookServiceTests
                 Published.Add((order.UserId, order.Filled, created));
             return Task.CompletedTask;
         }
+        public List<int> BatchSizes = new();
+        protected override Task InsertBatch(OrderEntry[] orders)
+        {
+            lock (BatchSizes)
+                BatchSizes.Add(orders.Length);
+            return OnWrite(orders[0]);
+        }
         protected override Task InsertToDb(OrderEntry order)
         {
             LastOrder = order;
@@ -1896,6 +1903,42 @@ public class OrderBookServiceTests
             Assert.That(orderBookService.GetUserOrders("user-" + user).All(o => o.Filled == 10 && o.IsEstimate == false), Is.True);
         }
         Assert.That(orderBookService.GetUserOrders("unaffected").Single().Filled, Is.Zero);
+    }
+
+    [Test]
+    public async Task SameItemObservationBatchesRowsBeforePublishingAndRetriesFailures()
+    {
+        var time = DateTime.UtcNow;
+        var view = new PlayerOrderObservation { UserId = "1", PlayerName = "one", Timestamp = time,
+            Orders = Enumerable.Range(1, 70).Select(i => new OrderEntry { ItemId = "COAL", Amount = 10,
+                Timestamp = time.AddSeconds(-i), PricePerUnit = i }).ToList() };
+        orderBookService.OnWrite = _ => throw new InvalidOperationException("unavailable");
+        Assert.ThrowsAsync<InvalidOperationException>(() => orderBookService.ObservePlayerOrders(view));
+        Assert.That(orderBookService.Published, Is.Empty);
+        Assert.That(orderBookService.GetUserOrders("1"), Is.Empty);
+
+        orderBookService.OnWrite = _ => Task.CompletedTask;
+        orderBookService.BatchSizes.Clear();
+        await orderBookService.ObservePlayerOrders(view);
+        Assert.That(orderBookService.BatchSizes, Is.EqualTo(new[] { 16, 16, 16, 16, 6 }));
+        Assert.That(orderBookService.Published, Has.Count.EqualTo(1));
+        Assert.That(orderBookService.GetUserOrders("1"), Has.Count.EqualTo(70));
+        Assert.That(orderBookService.GetUserOrders("1").Single(o => o.IsTopOrder == true).PricePerUnit, Is.EqualTo(70));
+    }
+
+    [Test]
+    public async Task SameMillisecondOrdersUseSequentialWritesEvenAcrossSides()
+    {
+        var time = DateTime.UtcNow.Date.AddHours(-1);
+        var writes = new List<bool>();
+        orderBookService.OnWrite = order => { writes.Add(order.IsSell); return Task.CompletedTask; };
+        await orderBookService.ObservePlayerOrders(new() { UserId = "1", PlayerName = "one", Timestamp = DateTime.UtcNow,
+            Orders = new() {
+                new() { ItemId = "COAL", Timestamp = time, Amount = 1 },
+                new() { ItemId = "COAL", Timestamp = time.AddTicks(1), Amount = 2, IsSell = true }
+            } });
+        Assert.That(orderBookService.BatchSizes, Is.Empty);
+        Assert.That(writes, Is.EqualTo(new[] { false, true }));
     }
 
     [Test]
