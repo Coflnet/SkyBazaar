@@ -1,17 +1,12 @@
 using System.Threading;
 using System.Threading.Tasks;
-using Microsoft.EntityFrameworkCore;
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Confluent.Kafka;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
-using Coflnet.Sky.SkyAuctionTracker.Controllers;
 using dev;
-using System.Linq;
 using System.Collections.Generic;
 using System;
-using Cassandra;
 
 namespace Coflnet.Sky.SkyAuctionTracker.Services
 {
@@ -33,69 +28,77 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
             this.orderBookService = orderBookService;
             this.bazaarService = bazaarService;
         }
+
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
         {
-            // Restore matching independently of history-table setup and HTTP startup.
-            // Until ready, personal observations retry and fast price observations are dropped.
-            _ = orderBookService.Load().ContinueWith(t =>
-            {
-                if (t.IsFaulted)
-                    logger.LogError(t.Exception, "order book background load failed");
-            }, TaskScheduler.Default);
-            await bazaarService.Create();
-            var backoff = new ConsumeBackoff();
-            await ConsumeRetryLoop.RunAsync(
-                () => GetConsumeTask(backoff, stoppingToken),
-                backoff,
-                LogConsumeFailure,
-                Task.Delay,
-                stoppingToken);
+            var matching = RunMatching(stoppingToken);
+            var history = RunHistory(stoppingToken);
+            // Surface a startup failure even while the other consumer keeps running.
+            await Task.WhenAny(matching, history).Unwrap();
+            await Task.WhenAll(matching, history);
         }
 
-        private void LogConsumeFailure(Exception e, TimeSpan wait)
+        private async Task RunMatching(CancellationToken stoppingToken)
         {
-            if (e is NoHostAvailableException noHost)
-                logger.LogError(Newtonsoft.Json.JsonConvert.SerializeObject(noHost.Errors));
-            logger.LogError(e, "consume & insert failed, retrying in {delay}", wait);
+            await orderBookService.Load().WaitAsync(stoppingToken);
+            if (!orderBookService.IsReady)
+                throw new InvalidOperationException("Bazaar ledger restore failed");
+
+            // The first assignment starts at the head. On restart, ignore committed backlog
+            // from before this ledger was restored, just as we ignore observations during load.
+            var restored = DateTime.UtcNow;
+            await Consume(config["KAFKA:CONSUMER_GROUP"] + "-matching", AutoOffsetReset.Latest, 1,
+                pulls => Match(pulls, restored), stoppingToken);
         }
 
-        private Task GetConsumeTask(ConsumeBackoff backoff, CancellationToken stoppingToken)
+        internal async Task Match(IEnumerable<BazaarPull> pulls, DateTime restored)
         {
-            logger.LogInformation($"starting consumption from {config["TOPICS:BAZAAR"]}");
-            return Kafka.KafkaConsumer.ConsumeBatch<BazaarPull>(config, config["TOPICS:BAZAAR"], async bazaar =>
+            foreach (var pull in pulls)
             {
-                consumeCounter.Inc();
-                foreach (var b in bazaar)
+                if (pull.Timestamp < restored || pull.Timestamp < DateTime.UtcNow.AddHours(-2))
                 {
-                    if (b.Timestamp < DateTime.Now - TimeSpan.FromHours(2))
-                    {
-                        BazaarTelemetry.Observation(logger, "kafka", null, b.Timestamp, "expired");
-                        continue;
-                    }
-                    try
-                    {
-                        await orderBookService.BazaarPull(b);
-                    }
-                    catch (Exception e)
-                    {
-                        logger.LogError(e, "orderbook check");
-                    }
+                    BazaarTelemetry.Observation(logger, "kafka", null, pull.Timestamp, "expired");
+                    continue;
                 }
-                // Matching must not wait for historical price storage.
-                var session = await bazaarService.GetSession();
-                Console.WriteLine($"retrieved batch {bazaar.Count()}, start processing");
                 try
                 {
-                    await bazaarService.AddEntry(bazaar, session);
+                    await orderBookService.BazaarPull(pull);
                 }
                 catch (Exception e)
                 {
-                    logger.LogError(e, "saving bazaar batch");
-                    throw;
+                    // A bad snapshot must not prevent the next full snapshot from matching.
+                    logger.LogError(e, "Order matching failed for {Timestamp}", pull.Timestamp);
                 }
+            }
+        }
+
+        private async Task RunHistory(CancellationToken stoppingToken)
+        {
+            await bazaarService.Create();
+            // Keep the original group's offsets. Slow history writes must not hold up matching.
+            await Consume(config["KAFKA:CONSUMER_GROUP"], AutoOffsetReset.Earliest, 5, async bazaar =>
+            {
+                consumeCounter.Inc();
+                var session = await bazaarService.GetSession();
+                await bazaarService.AddEntry(bazaar, session);
                 await bazaarService.CheckAggregation(session, bazaar);
-                backoff.Reset();
-            }, stoppingToken, config["KAFKA:CONSUMER_GROUP"], 5);
+            }, stoppingToken);
+        }
+
+        private Task Consume(string group, AutoOffsetReset start, int batchSize,
+            Func<IEnumerable<BazaarPull>, Task> process, CancellationToken stoppingToken)
+        {
+            var backoff = new ConsumeBackoff();
+            return ConsumeRetryLoop.RunAsync(
+                () => Kafka.KafkaConsumer.ConsumeBatch<BazaarPull>(config, config["TOPICS:BAZAAR"], async batch =>
+                {
+                    await process(batch);
+                    backoff.Reset();
+                }, stoppingToken, group, batchSize, start),
+                backoff,
+                (error, delay) => logger.LogError(error, "Bazaar consumer {Group} failed, retrying in {Delay}", group, delay),
+                Task.Delay,
+                stoppingToken);
         }
     }
 }

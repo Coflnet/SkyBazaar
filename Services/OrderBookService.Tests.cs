@@ -289,7 +289,34 @@ public class OrderBookServiceTests
             Timestamp = created, Amount = 64, Filled = 64, Claimed = 64, ClosedAt = DateTime.UtcNow.AddDays(-8) });
         await orderBookService.BazaarPull(new() { Timestamp = DateTime.UtcNow, Products = new() });
         Assert.That(orderBookService.GetSnapshotOrders("owner"), Is.Empty);
-        Assert.That(orderBookService.RemovedOrder, Is.Not.Null);
+        Assert.That(orderBookService.RemovedOrder, Is.Null);
+        // A new order with the same identity must not inherit the evicted closure.
+        await orderBookService.AddOrder(new() { UserId = "owner", ItemId = "COAL", Timestamp = created, Amount = 64 });
+        Assert.That(orderBookService.GetUserOrders("owner"), Has.Count.EqualTo(1));
+    }
+
+    [Test]
+    public async Task MatchingIgnoresPreRestoreBacklogAndPublishesWithoutHistoryStorage()
+    {
+        var restored = DateTime.UtcNow.AddSeconds(-30);
+        var order = LoadedOrder(1, 0);
+        await orderBookService.AddOrder(order);
+        var matcher = new BazaarBackgroundService(null, NullLogger<BazaarBackgroundService>.Instance, orderBookService, null);
+        dev.BazaarPull Pull(DateTime time) => new() { Timestamp = time, Products = new() {
+            new() { ProductId = order.ItemId, BuySummery = new(), SellSummary = new() {
+                new() { PricePerUnit = order.PricePerUnit + 1, Amount = 15 },
+                new() { PricePerUnit = order.PricePerUnit, Amount = order.Amount }
+            } }
+        } };
+        orderBookService.Published.Clear();
+        await matcher.Match(new[] { Pull(restored.AddSeconds(-1)) }, restored);
+        Assert.That(orderBookService.Published, Is.Empty);
+
+        await matcher.Match(new[] { Pull(restored.AddSeconds(1)) }, restored);
+        Assert.That(orderBookService.GetUserOrders(order.UserId).Single().IsTopOrder, Is.False);
+        Assert.That(orderBookService.Published.Any(p => p.UserId == order.UserId), Is.True);
+        messageApiMock.Verify(m => m.MessageSendUserIdPostAsync(order.UserId,
+            It.Is<MessageContainer>(message => message.SourceSubId == "outbid"), 0, default), Times.Once);
     }
 
     [TestCase(true, true)]

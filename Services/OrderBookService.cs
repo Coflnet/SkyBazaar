@@ -19,7 +19,7 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services;
 
 public class OrderBookService
 {
-    private const int OrderBookLoadPageSize = 256;
+    private const int OrderBookLoadPageSize = 1024;
     private static readonly TimeSpan ClosedRetention = TimeSpan.FromDays(7);
     private static readonly ParallelOptions LedgerConcurrency = new() { MaxDegreeOfParallelism = 8 };
     private readonly IMessageApi messageApi;
@@ -609,7 +609,7 @@ public class OrderBookService
         });
 
         foreach (var closed in AllUserOrders.Where(o => o.ClosedAt <= DateTime.UtcNow - ClosedRetention).ToList())
-            await RemoveOrder(closed.ItemId, closed.UserId, closed.Timestamp);
+            await RemoveOrder(closed.ItemId, closed.UserId, closed.Timestamp, expiredHistory: closed);
 
         var itemsToRemove = lastBazaarItems.Except(currentBazaarItems).ToHashSet();
         foreach (var order in AllUserOrders.Where(o => !o.ClosedAt.HasValue && itemsToRemove.Contains(o.ItemId)).ToList())
@@ -674,7 +674,7 @@ public class OrderBookService
         finally { gate.Release(); }
     }
 
-    public async Task RemoveOrder(string itemTag, string userId, DateTime timestamp, bool publish = true)
+    public async Task RemoveOrder(string itemTag, string userId, DateTime timestamp, bool publish = true, OrderEntry expiredHistory = null)
     {
         timestamp = DatabaseTime(timestamp);
         var gate = itemLocks.GetOrAdd(itemTag, _ => new(1));
@@ -684,6 +684,13 @@ public class OrderBookService
             if (!ordersLoaded)
                 removedDuringLoad[(itemTag, userId, timestamp)] = 0;
             var orders = IndexedOrders(ordersByItem, itemTag).Where(o => o.UserId == userId && o.Timestamp == timestamp).ToList();
+            // A live update may have replaced the row between the retention scan and this lock.
+            if (expiredHistory != null)
+            {
+                orders.RemoveAll(o => !ReferenceEquals(o, expiredHistory) || !(o.ClosedAt <= DateTime.UtcNow - ClosedRetention));
+                if (orders.Count == 0)
+                    return;
+            }
             // Older clients still delete orders without first sending cumulative claim evidence.
             // Retain only what is actually known; disappearance never implies a claim.
             if (orders.Count == 0)
@@ -694,7 +701,9 @@ public class OrderBookService
                 marketFillTimes.TryRemove(id, out _);
                 if (order.ClosedAt <= DateTime.UtcNow - ClosedRetention)
                 {
-                    await RemoveFromDb(order);
+                    // Closed rows have a seven-day TTL. The market sweep only needs to evict the cache.
+                    if (expiredHistory == null)
+                        await RemoveFromDb(order);
                     ordersByItem[itemTag].TryRemove(id, out _);
                     ordersByUser[userId].TryRemove(id, out _);
                 }
