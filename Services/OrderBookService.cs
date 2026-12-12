@@ -815,6 +815,9 @@ public class OrderBookService
 
     internal async Task AddLoadedOrder(OrderEntry order)
     {
+        // Closed rows have a write TTL. Per-row deletes here block matching for the entire restore.
+        if (order.ClosedAt <= DateTime.UtcNow - ClosedRetention)
+            return;
         order.Timestamp = DatabaseTime(order.Timestamp);
         order.IsExpired |= order.ClosedAt.HasValue || order.Timestamp <= DateTime.UtcNow.AddDays(-7);
         var gate = itemLocks.GetOrAdd(order.ItemId, _ => new(1));
@@ -824,11 +827,6 @@ public class OrderBookService
             if (removedDuringLoad.ContainsKey((order.ItemId, order.UserId, order.Timestamp))
                 || ordersByItem.TryGetValue(order.ItemId, out var owned) && owned.ContainsKey(OrderId(order)))
                 return; // A live observation/removal takes precedence over a startup database read.
-            if (order.ClosedAt <= DateTime.UtcNow - ClosedRetention)
-            {
-                await RemoveFromDb(order);
-                return;
-            }
             IndexOrder(order);
             var book = cache.GetOrAdd(order.ItemId, _ => new());
             var side = order.IsSell ? book.Sell : book.Buy;

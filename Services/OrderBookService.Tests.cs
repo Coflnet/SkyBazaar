@@ -249,14 +249,21 @@ public class OrderBookServiceTests
     }
 
     [Test]
-    public async Task RestoringExpiredClosedHistoryDeletesThePersistedRow()
+    public async Task RestoreSkipsExpiredClosedHistoryWithoutBlockingLiveOrdersOnDeletes()
     {
         var order = new OrderEntry { UserId = "owner", PlayerName = "Ekwav", ItemId = "COAL",
             Timestamp = DateTime.UtcNow.AddDays(-20), Amount = 64, Filled = 64, Claimed = 64,
             ClosedAt = DateTime.UtcNow.AddDays(-8), IsExpired = true };
-        await orderBookService.AddLoadedOrder(order);
-        Assert.That(orderBookService.RemovedOrder, Is.SameAs(order));
-        Assert.That(orderBookService.GetSnapshotOrders("owner"), Is.Empty);
+        var service = LoadingService();
+        var live = LoadedOrder(2, 0);
+        service.Pages = (call, _) => call == 1 ? (new[] { order }, State(1)) : (new[] { live }, null);
+
+        await service.RunLoad();
+
+        Assert.That(service.RemovedOrder, Is.Null);
+        Assert.That(service.GetSnapshotOrders("owner"), Is.Empty);
+        Assert.That(service.Published.Select(p => p.UserId), Is.EqualTo(new[] { live.UserId }));
+        Assert.That(BazaarTelemetry.Ready.Value, Is.EqualTo(1));
     }
 
     [Test]
