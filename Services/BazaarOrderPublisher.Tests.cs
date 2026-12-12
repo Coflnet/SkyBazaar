@@ -104,8 +104,9 @@ public class BazaarOrderPublisherTests
         names.SetResult(new());
     }
 
-    [Test]
-    public async Task RedisFailureRetainsTheFillEvenIfTheOrderIsClaimedBeforeRetry()
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task RedisFailureRetainsTheFillEvenIfTheOrderIsClaimedBeforeRetry(bool timeout)
     {
         var redis = new Mock<IConnectionMultiplexer>();
         var db = new Mock<IDatabase>();
@@ -114,6 +115,7 @@ public class BazaarOrderPublisherTests
         RedisValue[] delivered = null;
         db.Setup(d => d.ScriptEvaluateAsync(BazaarOrderPublisher.PublishScript, It.IsAny<RedisKey[]>(), It.IsAny<RedisValue[]>(), CommandFlags.None))
             .Returns<string, RedisKey[], RedisValue[], CommandFlags>((script, keys, values, flags) => {
+                if (!available && timeout) throw new RedisTimeoutException("Redis timeout", CommandStatus.Sent);
                 if (!available) throw new RedisServerException("Redis restarting");
                 delivered = values;
                 return Task.FromResult((RedisResult)null);

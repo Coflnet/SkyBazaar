@@ -113,7 +113,7 @@ public class BazaarOrderPublisher([FromKeyedServices("bazaar")] IConnectionMulti
                     throw new InvalidOperationException("Lost Bazaar ledger ownership");
                 failures = 0;
             }
-            catch (RedisException e) when (++failures < 3)
+            catch (Exception e) when ((e is RedisException or RedisTimeoutException) && ++failures < 3)
             {
                 logger.LogWarning(e, "Retrying Bazaar writer renewal");
             }
@@ -168,7 +168,7 @@ public class BazaarOrderPublisher([FromKeyedServices("bazaar")] IConnectionMulti
             BazaarTelemetry.PendingUsers.Dec();
             BazaarTelemetry.PendingFills.Dec(update.Fills.Count);
         }
-        catch (RedisException e)
+        catch (Exception e) when (e is RedisException or RedisTimeoutException)
         {
             update.Failures++;
             BazaarTelemetry.Publications.WithLabels("failure").Inc();
