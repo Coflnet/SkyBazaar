@@ -1510,6 +1510,38 @@ public class OrderBookServiceTests
         await orderBookService.ObservePlayerOrders(observation);
         Assert.That(orderBookService.GetUserOrders("1").Single().PlayerName, Is.EqualTo("alt"));
     }
+
+    [Test]
+    public async Task RetainedOrdersPreserveMarketFillsWithoutWritingOrCreatingRows()
+    {
+        var time = DateTime.UtcNow.AddSeconds(-15);
+        await orderBookService.AddOrder(new() { UserId = "1", PlayerName = "one", ItemId = "WHEAT", Amount = 64,
+            PricePerUnit = 10, Timestamp = time });
+        await orderBookService.AddOrder(new() { UserId = "1", PlayerName = "one", ItemId = "COAL", Amount = 64,
+            PricePerUnit = 10, Timestamp = time });
+        await orderBookService.UpdateOrderBook(new() { ItemTag = "WHEAT", Timestamp = time.AddSeconds(10),
+            BuyOrders = new() { new() { PricePerUnit = 10, Amount = 32 } } });
+        orderBookService.OnWrite = order => {
+            Assert.That(order.ItemId, Is.EqualTo("COAL"));
+            return Task.CompletedTask;
+        };
+
+        var controller = new Coflnet.Sky.SkyAuctionTracker.Controllers.OrderBookController(orderBookService);
+        var result = await controller.ObservePlayerOrders(new() { UserId = "1", PlayerName = "one", Timestamp = time.AddSeconds(11),
+            RetainedOrders = new() {
+                new() { ItemId = "WHEAT", Timestamp = time, UserId = "2", PlayerName = "alt", Amount = 64, Filled = 16 },
+                new() { ItemId = "DIAMOND", Timestamp = time, Amount = 64 },
+                new() { ItemId = "COAL", Timestamp = time, IsSell = true } } });
+
+        Assert.That(result, Is.TypeOf<Microsoft.AspNetCore.Mvc.OkResult>());
+        var saved = orderBookService.GetUserOrders("1").Single();
+        Assert.That(saved.ItemId, Is.EqualTo("WHEAT"));
+        Assert.That(saved.PlayerName, Is.EqualTo("one"));
+        Assert.That(saved.Filled, Is.EqualTo(32));
+        Assert.That(saved.IsEstimate, Is.True);
+        Assert.That(orderBookService.GetUserOrders("2"), Is.Empty);
+    }
+
     [Test]
     public async Task StartupLoadIdentifiesExistingLiquidityAndCannotReviveCancelledOrders()
     {
@@ -1729,13 +1761,15 @@ public class OrderBookServiceTests
         Assert.That((await orderBookService.GetOrderBook("WHEAT")).Buy, Is.Empty);
     }
 
-    [Test]
-    public async Task InvalidPersonalViewReturnsBadRequestWithoutReplacingTrackedOrders()
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task InvalidPersonalViewReturnsBadRequestWithoutReplacingTrackedOrders(bool retained)
     {
         var controller = new Coflnet.Sky.SkyAuctionTracker.Controllers.OrderBookController(orderBookService);
         var result = await controller.ObservePlayerOrders(new() {
             UserId = "1", PlayerName = "Ekwav", Timestamp = DateTime.UtcNow.AddSeconds(-1),
-            Orders = new() { new() { Amount = 64, ItemId = null } }
+            Orders = retained ? new() : new() { new() { Amount = 64 } },
+            RetainedOrders = retained ? new() { new() { ItemId = "WHEAT" } } : null
         });
         Assert.That(result, Is.TypeOf<Microsoft.AspNetCore.Mvc.BadRequestObjectResult>());
         Assert.That(orderBookService.LastOrder, Is.Null);

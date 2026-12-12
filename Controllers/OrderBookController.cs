@@ -150,6 +150,7 @@ namespace Coflnet.Sky.SkyAuctionTracker.Controllers
 
         /// <summary>Reconciles a player's orders observed through a description upload.</summary>
         [HttpPost("player")]
+        [HttpPost("player/profiles")]
         public async Task<IActionResult> ObservePlayerOrders(PlayerOrderObservation observation)
         {
             if (!service.IsReady) return Loading();
@@ -157,6 +158,8 @@ namespace Coflnet.Sky.SkyAuctionTracker.Controllers
                 || observation.Timestamp > DateTime.UtcNow || observation.Orders == null
                 || observation.Orders.Exists(o => o == null || string.IsNullOrWhiteSpace(o.ItemId) || o.Amount <= 0))
                 return BadRequest(new { code = "invalid_player_orders", message = "Player orders require a user, player name, non-future observation timestamp, item IDs and positive amounts" });
+            if (observation.RetainedOrders?.Exists(o => o == null || string.IsNullOrWhiteSpace(o.ItemId) || o.Timestamp == default) == true)
+                return BadRequest(new { code = "invalid_player_orders", message = "Retained orders require item IDs and order timestamps" });
             await service.ObservePlayerOrders(observation);
             return Ok();
         }

@@ -9,4 +9,5 @@ public class PlayerOrderObservation
     public string PlayerName { get; set; }
     public DateTime Timestamp { get; set; }
     public List<OrderEntry> Orders { get; set; } = new();
+    public List<OrderEntry> RetainedOrders { get; set; }
 }

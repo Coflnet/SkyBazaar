@@ -64,7 +64,10 @@ public class OrderBookService
     internal Task<string> GetSnapshot(string userId) =>
         publisher.Publish(userId, null, false, () => GetSnapshotOrders(userId), notify: false);
 
-    internal static string OrderId(OrderEntry o) => $"{o.UserId}:{o.ItemId}:{o.Timestamp.Ticks}:{o.IsSell}";
+    internal static string OrderId(OrderEntry o) => OrderId(o.UserId, o.ItemId, o.Timestamp, o.IsSell);
+
+    private static string OrderId(string userId, string itemId, DateTime timestamp, bool isSell) =>
+        $"{userId}:{itemId}:{timestamp.Ticks}:{isSell}";
 
     protected virtual Task PublishOrders(OrderEntry changed, bool created = false) =>
         publisher.Publish(changed.UserId, changed.PlayerName, created,
@@ -743,9 +746,12 @@ public class OrderBookService
                     await AddOrder(order, observed: true, observedAt: observation.Timestamp);
                 }
             });
-            var observed = observation.Orders.Select(OrderId).ToHashSet();
+            var present = observation.Orders.Select(OrderId).ToHashSet();
+            if (observation.RetainedOrders != null)
+                present.UnionWith(observation.RetainedOrders.Select(o =>
+                    OrderId(observation.UserId, o.ItemId, DatabaseTime(o.Timestamp), o.IsSell)));
             var removed = IndexedOrders(ordersByUser, observation.UserId).Where(o => o.PlayerName == observation.PlayerName && o.Timestamp <= observation.Timestamp
-                && !o.ClosedAt.HasValue && !observed.Contains(OrderId(o))).ToList();
+                && !o.ClosedAt.HasValue && !present.Contains(OrderId(o))).ToList();
             await Parallel.ForEachAsync(removed, LedgerConcurrency,
                 async (order, _) => await RemoveOrder(order.ItemId, order.UserId, order.Timestamp, publish: false));
             await PublishOrders(new() { UserId = observation.UserId, PlayerName = observation.PlayerName });
