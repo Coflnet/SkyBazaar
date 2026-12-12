@@ -1,6 +1,6 @@
 FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
 WORKDIR /build
-RUN git clone --depth=1 https://github.com/Coflnet/HypixelSkyblock.git dev
+RUN git init dev && git -C dev remote add origin https://github.com/Coflnet/HypixelSkyblock.git && git -C dev fetch --depth=1 origin 259bf8354fc8c9007264433a1214bacba8df9516 && git -C dev checkout --detach FETCH_HEAD
 WORKDIR /build/sky
 COPY SkyBazaar.csproj SkyBazaar.csproj
 RUN dotnet restore
