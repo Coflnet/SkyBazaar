@@ -12,6 +12,7 @@ using Coflnet.Sky.SkyBazaar.Models;
 using Coflnet.Sky.Items.Client.Api;
 using Cassandra;
 using System.Threading;
+using System.Text.Json;
 
 namespace Coflnet.Sky.SkyAuctionTracker.Controllers
 {
@@ -22,6 +23,7 @@ namespace Coflnet.Sky.SkyAuctionTracker.Controllers
     [Route("api/[controller]")]
     public class BazaarController : ControllerBase
     {
+        private static readonly JsonSerializerOptions LivePricesJson = new(JsonSerializerDefaults.Web);
         private readonly BazaarService service;
         private readonly IItemsApi itemsApi;
         private readonly DepthExportService depthExport;
@@ -217,11 +219,11 @@ namespace Coflnet.Sky.SkyAuctionTracker.Controllers
 
         /// <summary>Gets the best ask and bid for every product in the latest Bazaar pull. Empty sides are zero.</summary>
         [HttpGet("prices/live")]
-        [ResponseCache(Duration = 20, Location = ResponseCacheLocation.Any, NoStore = false)]
+        [ResponseCache(Location = ResponseCacheLocation.None, NoStore = true)]
         public ActionResult<IEnumerable<ItemPrice>> GetLivePrices()
         {
             var live = service.GetLivePrices();
-            return live.Count == 0 ? StatusCode(503) : Ok(live);
+            return live.Count == 0 ? StatusCode(503) : new JsonResult(live, LivePricesJson);
         }
 
         [Route("movement")]

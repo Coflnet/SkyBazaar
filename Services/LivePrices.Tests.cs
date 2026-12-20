@@ -1,7 +1,14 @@
 using System;
+using System.Collections.Generic;
+using System.Reflection;
+using System.Text.Json;
+using Coflnet.Sky.SkyAuctionTracker.Controllers;
 using Coflnet.Sky.SkyAuctionTracker.Services;
 using Coflnet.Sky.SkyBazaar.Models;
 using MessagePack;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging.Abstractions;
 using NUnit.Framework;
 
 namespace Coflnet.Sky.SkyBazaar.Services;
@@ -37,5 +44,32 @@ public class LivePricesTests
         var quotes = BazaarService.LivePrices([new() { ProductId = "DIAMOND", TimeStamp = Now.AddMinutes(-3) }], Now);
 
         Assert.That(quotes, Is.Empty);
+    }
+
+    [Test]
+    public void LivePricesResponseIncludesZeroPricesInJson()
+    {
+        var service = new BazaarService(new ConfigurationBuilder().Build(), NullLogger<BazaarService>.Instance, null);
+        typeof(BazaarService).GetField("currentState", BindingFlags.Instance | BindingFlags.NonPublic)
+            .SetValue(service, new List<StorageQuickStatus> { new() { ProductId = "DIAMOND", TimeStamp = DateTime.UtcNow } });
+        var controller = new BazaarController(service, null, null);
+
+        var result = (JsonResult)controller.GetLivePrices().Result;
+        using var json = JsonDocument.Parse(JsonSerializer.Serialize(result.Value, (JsonSerializerOptions)result.SerializerSettings));
+        var quote = json.RootElement[0];
+
+        Assert.That(quote.GetProperty("productId").GetString(), Is.EqualTo("DIAMOND"));
+        Assert.That(quote.GetProperty("buyPrice").GetDouble(), Is.Zero);
+        Assert.That(quote.GetProperty("sellPrice").GetDouble(), Is.Zero);
+    }
+
+    [Test]
+    public void LivePricesResponseDisablesCaching()
+    {
+        var cache = typeof(BazaarController).GetMethod(nameof(BazaarController.GetLivePrices))
+            .GetCustomAttribute<ResponseCacheAttribute>();
+
+        Assert.That(cache.NoStore, Is.True);
+        Assert.That(cache.Location, Is.EqualTo(ResponseCacheLocation.None));
     }
 }
