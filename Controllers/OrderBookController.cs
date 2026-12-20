@@ -150,7 +150,6 @@ namespace Coflnet.Sky.SkyAuctionTracker.Controllers
 
         /// <summary>Reconciles a player's orders observed through a description upload.</summary>
         [HttpPost("player")]
-        [HttpPost("player/profiles")]
         public async Task<IActionResult> ObservePlayerOrders(PlayerOrderObservation observation)
         {
             if (!service.IsReady) return Loading();
@@ -163,6 +162,11 @@ namespace Coflnet.Sky.SkyAuctionTracker.Controllers
             await service.ObservePlayerOrders(observation);
             return Ok();
         }
+
+        /// <summary>Profile-aware order observations share validation with the original route.</summary>
+        [HttpPost("player/profiles")]
+        public Task<IActionResult> ObservePlayerProfileOrders(PlayerOrderObservation observation)
+            => ObservePlayerOrders(observation);
 
         /// <summary>
         /// Batch lookup of order books for multiple items
