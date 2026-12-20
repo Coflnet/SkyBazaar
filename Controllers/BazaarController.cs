@@ -203,7 +203,7 @@ namespace Coflnet.Sky.SkyAuctionTracker.Controllers
         }
 
         /// <summary>
-        /// 
+        /// Gets the latest bulk prices, with last-known prices for missing sides.
         /// </summary>
         /// <returns></returns>
         [Route("prices")]
@@ -213,6 +213,15 @@ namespace Coflnet.Sky.SkyAuctionTracker.Controllers
         {
             var tags = await itemsApi.ItemsBazaarTagsGetAsync();
             return await service.GetCurrentPrices(tags);
+        }
+
+        /// <summary>Gets the best ask and bid for every product in the latest Bazaar pull. Empty sides are zero.</summary>
+        [HttpGet("prices/live")]
+        [ResponseCache(Duration = 20, Location = ResponseCacheLocation.Any, NoStore = false)]
+        public ActionResult<IEnumerable<ItemPrice>> GetLivePrices()
+        {
+            var live = service.GetLivePrices();
+            return live.Count == 0 ? StatusCode(503) : Ok(live);
         }
 
         [Route("movement")]

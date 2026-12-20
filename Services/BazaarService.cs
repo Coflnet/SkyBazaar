@@ -185,6 +185,26 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
             });
         }
 
+        internal List<ItemPrice> GetLivePrices() => LivePrices(currentState, DateTime.UtcNow);
+
+        internal static List<ItemPrice> LivePrices(IReadOnlyCollection<StorageQuickStatus> snapshot, DateTime now)
+        {
+            if (snapshot.Count == 0)
+                return [];
+            var latest = snapshot.Max(s => s.TimeStamp);
+            if (now - latest > TimeSpan.FromMinutes(2))
+                return [];
+            return snapshot.Where(s => s.TimeStamp == latest).Select(s => new ItemPrice
+            {
+                ProductId = s.ProductId,
+                // Hypixel's buy summary is the book the player buys from (sell orders).
+                BuyPrice = s.BuyOrders?.Where(o => o.Amount > 0 && o.PricePerUnit > 0).MinBy(o => o.PricePerUnit)?.PricePerUnit ?? 0,
+                SellPrice = s.SellOrders?.Where(o => o.Amount > 0 && o.PricePerUnit > 0).MaxBy(o => o.PricePerUnit)?.PricePerUnit ?? 0,
+                DailyBuyVolume = (int)(s.BuyMovingWeek / 7),
+                DailySellVolume = (int)(s.SellMovingWeek / 7)
+            }).ToList();
+        }
+
 
         internal async Task CheckAggregation(ISession session, IEnumerable<BazaarPull> bazaar)
         {
