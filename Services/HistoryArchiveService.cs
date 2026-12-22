@@ -291,7 +291,7 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
 
         /// <summary>
         /// One row per 5-minute window for consumers that need evenly spaced data; the archive itself keeps every row. Prefers the higher <c>Count</c>, then the row
-        /// carrying order books, then the hot row. Result is sorted ascending by timestamp.
+        /// carrying order books, then one with a reference id, then the first one given (hot before legacy, a blob in time order). Result is sorted ascending by timestamp.
         /// </summary>
         internal static List<AggregatedQuickStatus> MergePerWindow(IEnumerable<AggregatedQuickStatus> hot, IEnumerable<AggregatedQuickStatus> legacy)
         {
@@ -312,7 +312,10 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
         {
             if (candidate.Count != current.Count)
                 return candidate.Count > current.Count;
-            return HasBooks(candidate) && !HasBooks(current);
+            if (HasBooks(candidate) != HasBooks(current))
+                return HasBooks(candidate);
+            // blobs of format v1 lost the reference id: the full row wins over such a copy
+            return candidate.ReferenceId != 0 && current.ReferenceId == 0;
         }
 
         private static bool HasBooks(AggregatedQuickStatus r) => r.SerialisedBuyOrders != null || r.SerialisedSellOrders != null;
@@ -540,9 +543,15 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
                 logger.LogWarning("HISTORY_ARCHIVE:DROP_LEGACY_TABLE=true but the audit completed only at {Completed:O}, other instances may still cache older blobs; not dropping the legacy table, restart {Wait} after the audit.", proof.Completed, 2 * S3BlobHistoryStore.MaxCacheAge);
                 return;
             }
-            logger.LogWarning("HISTORY_ARCHIVE:DROP_LEGACY_TABLE=true and the audit of {Completed:O} found all {Rows} rows of {Partitions} partitions archived; dropping legacy table QuickStatusMin now.", proof.Completed, proof.Rows, proof.Partitions);
             try
             {
+                var changed = await LegacyTableAudit.FindChangedBlobsAsync(db, blobStore, proof, cancellationToken).ConfigureAwait(false);
+                if (changed != null)
+                {
+                    logger.LogError("HISTORY_ARCHIVE:DROP_LEGACY_TABLE=true but the audit no longer describes the archive: {Reason}; not dropping the legacy table. Delete {Key} to audit again.", changed, LegacyTableAudit.CompleteKey);
+                    return;
+                }
+                logger.LogWarning("HISTORY_ARCHIVE:DROP_LEGACY_TABLE=true and the audit of {Completed:O} found all {Rows} rows of {Partitions} partitions archived; dropping legacy table QuickStatusMin now.", proof.Completed, proof.Rows, proof.Partitions);
                 await bazaar.DropLegacyMinuteTableAsync().ConfigureAwait(false);
                 await db.StringSetAsync(LegacyDroppedMarker, DateTime.UtcNow.ToString("O")).ConfigureAwait(false);
                 logger.LogWarning("Legacy table QuickStatusMin dropped successfully.");

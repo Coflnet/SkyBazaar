@@ -198,6 +198,19 @@ public class HistoryArchiveServiceTests
         Assert.That(merged[1].BuyPrice, Is.EqualTo(3));
     }
 
+    /// <summary>Between equally good rows of one table the archive used to keep the first; its readers now have to pick that one from the full blob.</summary>
+    [Test]
+    public void MergePerWindow_PicksTheSameRowsFromAFullBlobAsFromTheTable()
+    {
+        var t = new DateTime(2026, 6, 1, 12, 0, 0, DateTimeKind.Utc);
+        var random = new Random(4);
+        var rows = Enumerable.Range(0, 400).Select(i => Row(t.AddSeconds(45 * i), count: (short)random.Next(1, 3), books: random.Next(2) == 0, price: i)).ToList();
+        var before = HistoryArchiveService.MergePerWindow(rows, null);
+        var blob = ArchivedMinuteBlock.FromRows(Product, Bucket, new ArchiveUnion(null, rows.OrderBy(_ => random.Next())).Rows());
+        Assert.That(HistoryArchiveService.MergePerWindow(blob.ToRows(), null).Select(r => r.BuyPrice), Is.EqualTo(before.Select(r => r.BuyPrice)));
+        Assert.That(before, Has.Count.EqualTo(60));
+    }
+
     [Test]
     public void MergePerWindow_SortsAscending()
     {
@@ -351,7 +364,10 @@ public class HistoryArchiveServiceTests
     public async Task ProcessBucket_RewritesV1Blob()
     {
         var rows = Rows(Bucket);
-        service.Hot[Bucket] = rows;
+        // v1 kept only the time of its first row exactly
+        service.Hot[Bucket] = rows.Skip(1).ToList();
+        foreach (var row in service.Hot[Bucket])
+            row.TimeStamp = row.TimeStamp.AddMilliseconds(100);
         var v1 = ArchivedMinuteBlock.FromRows(Product, Bucket, rows);
         v1.FormatVersion = 1;
         v1.SerialisedBuyOrders = null;
@@ -363,7 +379,8 @@ public class HistoryArchiveServiceTests
         Assert.That(outcome, Is.EqualTo(BucketOutcome.Archived));
         Assert.That(events, Does.Contain("write"));
         Assert.That(blobs[Bucket].FormatVersion, Is.EqualTo(2));
-        Assert.That(blobs[Bucket].SerialisedBuyOrders, Is.Not.Null);
+        Assert.That(blobs[Bucket].SerialisedBuyOrders.Count(b => b != null), Is.EqualTo(3));
+        Assert.That(blobs[Bucket].ToRows(), Has.Exactly(7).Items);
     }
 
     /// <summary>A rewrite for one hot row must neither lose what only the blob has nor any other hot row before the hot partitions are deleted.</summary>

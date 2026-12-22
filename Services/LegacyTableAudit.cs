@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
@@ -37,7 +38,7 @@ internal sealed record LegacyAuditTarget(Guid? TableId, string ArchiveLocation, 
 internal sealed class LegacyAuditState
 {
     /// <summary>Bump when the audit checks something else than before; older progress and markers are ignored then.</summary>
-    internal const int CurrentVersion = 1;
+    internal const int CurrentVersion = 2;
     private static readonly JsonSerializerSettings strict = new() { MissingMemberHandling = MissingMemberHandling.Error };
 
     public int Version { get; set; }
@@ -61,6 +62,8 @@ internal sealed class LegacyAuditState
     /// <summary>Rows the audit had to add to the archive and the blobs it changed for them.</summary>
     public long AddedRows { get; set; }
     public long RepairedBuckets { get; set; }
+    /// <summary>Blobs whose verified version is recorded under <see cref="LegacyTableAudit.BlobsKey"/>; set on completion.</summary>
+    public long Blobs { get; set; }
     /// <summary>Rows that could not be archived and failed reads or writes of the current pass.</summary>
     public long Unresolved { get; set; }
     public long Errors { get; set; }
@@ -86,7 +89,7 @@ internal sealed class LegacyAuditState
 
     /// <summary>True if every range of the ring was found completely archived.</summary>
     [JsonIgnore]
-    public bool IsComplete => Completed != null && Partitions > 0 && Rows >= Partitions && FailedRanges.Count == 0 && Unresolved == 0 && Errors == 0
+    public bool IsComplete => Completed != null && Blobs > 0 && Partitions > 0 && Rows >= Partitions && FailedRanges.Count == 0 && Unresolved == 0 && Errors == 0
         && CleanRanges.Order().SequenceEqual(Enumerable.Range(0, RangeCount));
 
     /// <summary>Parses a stored document; null if there is none, or if a field is missing or unknown.</summary>
@@ -118,7 +121,10 @@ internal class LegacyTableAudit
 {
     internal const string StateKey = "bazaar_archive:legacy_audit:state";
     internal const string CompleteKey = "bazaar_archive:legacy_audit:complete";
+    /// <summary>Hash of every audited blob ("product:bucket") and the version that was verified to hold all legacy rows of its bucket.</summary>
+    internal const string BlobsKey = "bazaar_archive:legacy_audit:blobs";
     internal const int RangeCount = 1024;
+    private const int ParallelVersionChecks = 16;
     private const int MaxErrorRangesInARow = 3;
 
     private readonly BazaarService bazaar;
@@ -159,6 +165,26 @@ internal class LegacyTableAudit
         return target.TableId != null && target.Consistency == ConsistencyLevel.All && marker?.IsAbout(target) == true && marker.IsComplete ? marker : null;
     }
 
+    /// <summary>
+    /// Compares every audited blob with the version that was verified. Another version can come from an instance that does not know
+    /// the merge rules (an older image, during a rollout or after a rollback) and may lack audited rows. Null if nothing changed, otherwise the reason.
+    /// </summary>
+    internal static async Task<string> FindChangedBlobsAsync(IDatabase db, IBlobHistoryStore store, LegacyAuditState proof, CancellationToken ct)
+    {
+        var audited = await db.HashGetAllAsync(BlobsKey).ConfigureAwait(false);
+        if (audited.Length != proof.Blobs)
+            return $"{audited.Length} instead of {proof.Blobs} audited blob versions are recorded";
+        var changed = new ConcurrentQueue<string>();
+        await Parallel.ForEachAsync(audited, new ParallelOptions { MaxDegreeOfParallelism = ParallelVersionChecks, CancellationToken = ct }, async (blob, token) =>
+        {
+            var name = blob.Name.ToString();
+            var separator = name.LastIndexOf(':');
+            if (await store.ReadETagAsync(name[..separator], int.Parse(name[(separator + 1)..]), token).ConfigureAwait(false) != blob.Value)
+                changed.Enqueue(name);
+        }).ConfigureAwait(false);
+        return changed.IsEmpty ? null : $"{changed.Count} of {audited.Length} audited blobs were changed since, for example {changed.First()}";
+    }
+
     /// <summary>Audits token ranges until <paramref name="until"/>, continuing where the last call or process stopped.</summary>
     internal async Task RunAsync(DateTime until, CancellationToken ct)
     {
@@ -180,7 +206,10 @@ internal class LegacyTableAudit
 
         var state = LegacyAuditState.Parse(await db.StringGetAsync(StateKey).ConfigureAwait(false));
         if (state?.IsAbout(target) != true)
+        {
             state = LegacyAuditState.Start(target);
+            await db.KeyDeleteAsync(BlobsKey).ConfigureAwait(false);
+        }
         await ScanAsync(db, state, until, ct).ConfigureAwait(false);
         if (state.NextRange() < 0)
             await FinishPassAsync(db, state).ConfigureAwait(false);
@@ -209,6 +238,7 @@ internal class LegacyTableAudit
         if (state.FailedRanges.Count == 0)
         {
             state.Completed = DateTime.UtcNow;
+            state.Blobs = await db.HashLengthAsync(BlobsKey).ConfigureAwait(false);
             await db.StringSetAsync(CompleteKey, state.Serialise()).ConfigureAwait(false);
             await db.KeyDeleteAsync(StateKey).ConfigureAwait(false);
             LogSummary("complete", state);
@@ -330,7 +360,11 @@ internal class LegacyTableAudit
             logger.LogInformation("Legacy audit: added {Added} of {Rows} rows to {Product} bucket {Bucket}", merge.Added, rows.Count, product, bucket);
         }
         if (merge.Conflicts.Count == 0)
+        {
+            // a 90-day partition holds whole 30-day buckets, so this version was compared with every legacy row of the bucket
+            await redis.GetDatabase().HashSetAsync(BlobsKey, $"{product}:{bucket}", merge.ETag).ConfigureAwait(false);
             return;
+        }
         CountUnresolved(state, merge.Conflicts.Count);
         logger.LogWarning("Legacy audit: {Product} bucket {Bucket} has {Conflicts} rows whose archived row of the same time has other values; nothing was overwritten. First at {First:O}", product, bucket, merge.Conflicts.Count, merge.Conflicts[0].TimeStamp);
     }

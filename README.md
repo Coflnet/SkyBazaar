@@ -34,7 +34,16 @@ Nothing writes to `QuickStatusMin` any more; it only serves reads the R2 archive
 alone does not prove that: it covers products of the current live state and stops after a run of empty buckets. The
 audit reads the table itself and is the proof the drop requires.
 
-**1. Switch the audit on** (needs `HISTORY_ARCHIVE__ENABLED=true` and a working R2 configuration)
+**1. Roll out in two steps** (needs `HISTORY_ARCHIVE__ENABLED=true` and a working R2 configuration)
+
+Images from before the audit write blobs without looking at what another instance wrote, and can take audited rows out again.
+
+1. Deploy this version with the audit off and wait until no pod with an older image is left.
+2. Only then switch the audit on, as a separate configuration rollout. It has to start without progress: the Redis keys
+   `bazaar_archive:legacy_audit:state` and `bazaar_archive:legacy_audit:complete` must not exist.
+
+After any rollback to an older image: go back to step 1, delete both keys and let the audit run again. Do not roll back to
+an older image after the drop: its archive sweep can thin out blobs again, and the table is no longer there to repair them.
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -42,14 +51,14 @@ audit reads the table itself and is the proof the drop requires.
 | `HISTORY_ARCHIVE__LEGACY_AUDIT_CONSISTENCY` | `ALL` | Read consistency. Only `ALL` counts as proof: it needs every replica and sees rows that only one of them has |
 | `HISTORY_ARCHIVE__LEGACY_AUDIT_PARTITION_PAUSE_MS` | `500` | Throttle: pause after each (product, quarter) partition |
 
-It walks the token ring in 1024 ranges, lists the partitions that exist and compares each row (exact time and all values,
-order books byte by byte) with the blob of its 30-day bucket. Every row whose time is not in the blob is added, also when
-the blob already has another row of the same 5-minute window; archived rows are never changed or removed. The only
-exception are old v1 blobs: they lost the milliseconds, the order books and the reference id, so such a copy is replaced
-by the full row if everything it kept is equal. The blob is read back and has to hold the earlier archived rows and the
-table's rows. Sweep and audit write a blob only if it still has the version they read (`If-Match`/`If-None-Match`),
-otherwise they merge again. The audit sends no writes to Scylla; reads at `ALL` can trigger read repair there. Progress is
-stored after every range in Redis (`bazaar_archive:legacy_audit:state`), a restart repeats at most one range.
+It walks the token ring in 1024 ranges, lists the partitions that exist and compares each row (exact time and all
+values, order books byte by byte) with the blob of its 30-day bucket. Every row whose time is not in the blob is added,
+also when the blob already has another row of the same 5-minute window; archived rows are never changed or removed. The
+blob is read back and has to hold the earlier archived rows and the table's rows. Sweep and audit write a blob only if
+it still has the version they read (`If-Match`/`If-None-Match`), otherwise they merge again. The audit sends no writes
+to Scylla; reads at `ALL` can trigger read repair there. Progress is stored after every range in Redis
+(`bazaar_archive:legacy_audit:state`), a restart repeats at most one range. The verified version (ETag) of every blob is
+kept in the hash `bazaar_archive:legacy_audit:blobs`, which a new audit clears itself.
 
 **2. Check the result**
 
@@ -60,20 +69,23 @@ stored after every range in Redis (`bazaar_archive:legacy_audit:state`), a resta
 - Ranges with errors (a node down, R2 timeouts) are scanned again after the next sweep. After three such ranges in a row
   the audit pauses until then.
 - `unresolved` rows withhold the marker: the archive has other values for exactly the same time. The log names product and
-  bucket. Nothing was overwritten; decide by hand which row is right.
+  bucket. Nothing was overwritten; decide by hand which row is right. Blobs of format v1 (no order books) would show up here
+  with their first row; none should exist, R2 was only switched on after format v2.
 - The archive sweep has the same rule for hot rows: `sky_bazaar_archive_hot_conflicts` counts buckets whose hot partitions it
   keeps because the blob has other values for the same time.
 - `sky_bazaar_archive_write_conflicts` counts merges repeated because another writer changed the blob.
-- To audit again, delete both Redis keys.
+- To audit again, delete the keys `bazaar_archive:legacy_audit:state` and `bazaar_archive:legacy_audit:complete`.
 
 **3. Drop**
 
-Set `HISTORY_ARCHIVE__DROP_LEGACY_TABLE=true`. After the start delay of the next process the table is dropped if a complete sweep and
-a clean audit are recorded. The audit counts only for the table with the same id, the same R2 endpoint, bucket and prefix,
-at `ALL`, with all 1024 ranges listed, and once it is two hours old: until then another pod can answer from a blob it
-cached earlier. Otherwise the log says `not dropping the legacy table` with the reason, and reads keep using it; restart
-the service to try again. Whether a reader uses the table depends on whether it exists, not on this setting, so the
-setting can be removed afterwards. Running pods notice a drop, also a manual one, at their next read of the table.
+Set `HISTORY_ARCHIVE__DROP_LEGACY_TABLE=true`. After the start delay of the next process the table is dropped if a
+complete sweep and a clean audit are recorded. The audit counts only for the table with the same id, the same R2
+endpoint, bucket and prefix, at `ALL`, with all 1024 ranges listed, and once it is two hours old: until then another pod
+can answer from a blob it cached earlier. Right before the drop the version of every audited blob is compared with the
+recorded one; if one was changed, by whatever writer, the drop is refused and the audit has to run again. Otherwise the
+log says `not dropping the legacy table` with the reason, and reads keep using it; restart the service to try again.
+Whether a reader uses the table depends on whether it exists, not on this setting, so the setting can be removed
+afterwards. Running pods notice a drop, also a manual one, at their next read of the table.
 
 After the drop R2 is the only copy: while it is unreachable, history older than the hot window is missing from the answers. Scylla
 keeps an automatic `pre-drop` snapshot on every node, and the disk space with it, until `nodetool clearsnapshot`

@@ -245,22 +245,22 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
         }
 
         /// <inheritdoc/>
-        public async Task<bool> BlobExistsAsync(string productId, int bucketId, CancellationToken cancellationToken = default)
+        public async Task<string> ReadETagAsync(string productId, int bucketId, CancellationToken cancellationToken = default)
         {
             if (!enabled)
-                return false;
+                return null;
             try
             {
-                await client.GetObjectMetadataAsync(new GetObjectMetadataRequest
+                var metadata = await client.GetObjectMetadataAsync(new GetObjectMetadataRequest
                 {
                     BucketName = bucket,
                     Key = KeyFor(productId, bucketId),
                 }, cancellationToken).ConfigureAwait(false);
-                return true;
+                return metadata.ETag;
             }
             catch (AmazonS3Exception ex) when (ex.StatusCode == HttpStatusCode.NotFound)
             {
-                return false;
+                return null;
             }
         }
 

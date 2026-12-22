@@ -24,6 +24,7 @@ public class LegacyTableAuditTests
 
     private Dictionary<(string, short), List<AggregatedQuickStatus>> table;
     private ConcurrentDictionary<string, string> redisKeys;
+    private ConcurrentDictionary<string, string> auditedBlobs;
     private MemoryBlobStore store;
     private IConnectionMultiplexer redis;
     private FakeSession session;
@@ -33,6 +34,7 @@ public class LegacyTableAuditTests
     {
         table = new();
         redisKeys = new();
+        auditedBlobs = new();
         store = new();
         redis = MakeRedis();
         session = new FakeSession();
@@ -76,7 +78,9 @@ public class LegacyTableAuditTests
         public void Put(ArchivedMinuteBlock block)
             => objects[(block.ProductId, block.BucketId)] = ("v" + ++version, MessagePack.MessagePackSerializer.Serialize(block));
 
-        public Task<bool> BlobExistsAsync(string productId, int bucketId, CancellationToken ct = default) => Task.FromResult(objects.ContainsKey((productId, bucketId)));
+        public bool VersionsUnreadable;
+        public Task<string> ReadETagAsync(string productId, int bucketId, CancellationToken ct = default)
+            => VersionsUnreadable ? throw new TimeoutException() : Task.FromResult(objects.GetValueOrDefault((productId, bucketId)).ETag);
 
         public List<AggregatedQuickStatus> Rows(string productId, int bucketId) => ReadBlobUncachedAsync(productId, bucketId).Result?.ToRows().ToList() ?? new();
     }
@@ -240,7 +244,17 @@ public class LegacyTableAuditTests
         db.Setup(d => d.KeyExistsAsync(It.IsAny<RedisKey>(), It.IsAny<CommandFlags>()))
             .Returns<RedisKey, CommandFlags>((k, _) => Task.FromResult(redisKeys.ContainsKey(k)));
         db.Setup(d => d.KeyDeleteAsync(It.IsAny<RedisKey>(), It.IsAny<CommandFlags>()))
-            .Returns<RedisKey, CommandFlags>((k, _) => Task.FromResult(redisKeys.TryRemove(k, out var _)));
+            .Returns<RedisKey, CommandFlags>((k, _) =>
+            {
+                if (k == LegacyTableAudit.BlobsKey)
+                    auditedBlobs.Clear();
+                return Task.FromResult(redisKeys.TryRemove(k, out var _));
+            });
+        db.Setup(d => d.HashSetAsync(LegacyTableAudit.BlobsKey, It.IsAny<RedisValue>(), It.IsAny<RedisValue>(), It.IsAny<When>(), It.IsAny<CommandFlags>()))
+            .Returns<RedisKey, RedisValue, RedisValue, When, CommandFlags>((_, f, v, _, _) => { auditedBlobs[f] = v; return Task.FromResult(true); });
+        db.Setup(d => d.HashLengthAsync(LegacyTableAudit.BlobsKey, It.IsAny<CommandFlags>())).Returns(() => Task.FromResult((long)auditedBlobs.Count));
+        db.Setup(d => d.HashGetAllAsync(LegacyTableAudit.BlobsKey, It.IsAny<CommandFlags>()))
+            .Returns(() => Task.FromResult(auditedBlobs.Select(b => new HashEntry(b.Key, b.Value)).ToArray()));
         db.Setup(d => d.StringSetAsync(It.IsAny<RedisKey>(), It.IsAny<RedisValue>(), It.IsAny<Expiration>(), It.IsAny<ValueCondition>(), It.IsAny<CommandFlags>()))
             .Returns<RedisKey, RedisValue, Expiration, ValueCondition, CommandFlags>((k, v, _, _, _) => { redisKeys[k] = v; return Task.FromResult(true); });
         var mock = new Mock<IConnectionMultiplexer>();
@@ -377,23 +391,47 @@ public class LegacyTableAuditTests
         Assert.That(State.OpenRanges, Is.EqualTo(1));
     }
 
-    [Test]
-    public async Task V1Blob_OnlyItsLossyCopiesAreReplaced()
+    private void ArchiveAsV1(IEnumerable<AggregatedQuickStatus> rows)
     {
-        List<AggregatedQuickStatus> LegacyRows() => Rows(Bucket).Select((r, i) => { r.TimeStamp = r.TimeStamp.AddMilliseconds(100 * i); return r; }).ToList();
-        var changed = LegacyRows();
-        changed[2].BuyVolume = 999; // not what v1 kept of the third legacy row
-        var v1 = ArchivedMinuteBlock.FromRows(Listed, Bucket, changed);
+        var v1 = ArchivedMinuteBlock.FromRows(Listed, Bucket, rows.ToList());
         v1.FormatVersion = 1;
         v1.SerialisedBuyOrders = v1.SerialisedSellOrders = null;
         v1.ReferenceId = v1.TimestampDeltasMs = null;
         store.Put(v1);
-        var unmatched = v1.ToRows().Last();
+    }
+
+    /// <summary>A v1 row is never taken for a copy of a later one: equal numbers less than a second apart can be two real rows.</summary>
+    [Test]
+    public async Task ArchivedRow_SurvivesARowWithTheSameNumbersAMomentLater([Values] bool v1, [Values(true, false)] bool books)
+    {
+        AggregatedQuickStatus Archived() { var row = Row(Time(Bucket), books: false); row.ReferenceId = 0; return row; }
+        if (v1)
+            ArchiveAsV1(new[] { Archived() });
+        else
+            Archive(Listed, Bucket, new[] { Archived() });
+        AddLegacy(Listed, Archived());
+        await NewAudit().Run();
+        Assert.That(Marker.IsComplete, Is.True);
+
+        var hot = Row(Time(Bucket).AddMilliseconds(100), books: books);
+        var sweep = await ArchiveBlobMerger.MergeAsync(store, Listed, Bucket, new[] { hot }, default);
+        Assert.That((sweep.Added, sweep.Conflicts.Count), Is.EqualTo((1, 0)));
+        var stored = store.Rows(Listed, Bucket);
+        Assert.That(stored.Select(r => (r.TimeStamp, r.ReferenceId)), Is.EqualTo(new[] { (Time(Bucket), 0L), (hot.TimeStamp, 7L) }));
+        Assert.That(HistoryArchiveService.MergePerWindow(stored, null).Single().TimeStamp, Is.EqualTo(hot.TimeStamp), "readers show the full row");
+    }
+
+    /// <summary>The first row of a v1 blob kept its exact time but not its order books, which is for a person to decide.</summary>
+    [Test]
+    public async Task V1Blob_KeepsItsRowsNextToTheFullOnes_AndTheFirstOneIsUnresolved()
+    {
+        List<AggregatedQuickStatus> LegacyRows() => Rows(Bucket).Select((r, i) => { r.TimeStamp = r.TimeStamp.AddMilliseconds(100 * i); return r; }).ToList();
+        ArchiveAsV1(LegacyRows());
         AddLegacy(Listed, LegacyRows().ToArray());
         await NewAudit().Run();
-        Assert.That(Key(store.Rows(Listed, Bucket)), Is.EqualTo(Key(LegacyRows().Append(unmatched))));
-        Assert.That(store.Rows(Listed, Bucket).Count(r => r.SerialisedBuyOrders != null), Is.EqualTo(3));
-        Assert.That(Marker.IsComplete, Is.True);
+        Assert.That(store.Rows(Listed, Bucket).Select(r => r.TimeStamp), Is.EqualTo(
+            new[] { Time(Bucket), Time(Bucket, 1), Time(Bucket, 1).AddMilliseconds(100), Time(Bucket, 2), Time(Bucket, 2).AddMilliseconds(200) }));
+        Assert.That(Marker, Is.Null);
     }
 
     [Test]
@@ -585,7 +623,10 @@ public class LegacyTableAuditTests
     {
         var proof = LegacyAuditState.Start(new LegacyAuditTarget(session.LegacyId, store.Location, ConsistencyLevel.All));
         proof.CleanRanges.AddRange(Enumerable.Range(0, LegacyTableAudit.RangeCount));
-        (proof.Completed, proof.Partitions, proof.Rows) = (DateTime.UtcNow.AddHours(-3), 1, 1);
+        (proof.Completed, proof.Partitions, proof.Rows, proof.Blobs) = (DateTime.UtcNow.AddHours(-3), 1, 1, 1);
+        Archive(Listed, Bucket, Rows(Bucket));
+        auditedBlobs.Clear();
+        auditedBlobs[$"{Listed}:{Bucket}"] = store.ReadETagAsync(Listed, Bucket).Result;
         return proof;
     }
 
@@ -620,7 +661,7 @@ public class LegacyTableAuditTests
         Assert.That(await GateDrops(Proof().Serialise()), Is.True, "the unchanged marker is accepted");
         foreach (var spoil in new Action<LegacyAuditState>[]
         {
-            s => s.Completed = null, s => s.Completed = DateTime.UtcNow - S3BlobHistoryStore.MaxCacheAge, s => s.Completed = DateTime.UtcNow.AddDays(1), s => s.Unresolved = 1, s => s.Errors = 1, s => s.FailedRanges.Add(1), s => s.Partitions = 0, s => s.Rows = 0,
+            s => s.Completed = null, s => s.Completed = DateTime.UtcNow - S3BlobHistoryStore.MaxCacheAge, s => s.Completed = DateTime.UtcNow.AddDays(1), s => s.Unresolved = 1, s => s.Errors = 1, s => s.FailedRanges.Add(1), s => s.Partitions = 0, s => s.Rows = 0, s => s.Blobs = 0, s => s.Blobs = 2,
             s => s.CleanRanges.Remove(77), s => s.CleanRanges[77] = 78, s => s.RangeCount = 1023,
             s => s.Consistency = ConsistencyLevel.LocalQuorum, s => s.TableId = Guid.NewGuid(), s => s.ArchiveLocation = "r2/other/prefix/", s => s.Version++,
         })
@@ -630,6 +671,40 @@ public class LegacyTableAuditTests
             Assert.That(await GateDrops(marker.Serialise()), Is.False, marker.Serialise());
         }
         Assert.That(await GateDrops("2026-12-22"), Is.False);
+    }
+
+    /// <summary>An instance with an image from before the merge rules writes without conditions and can take audited rows out of a blob.</summary>
+    [Test]
+    public async Task Gate_RefusesWhenAnAuditedBlobWasChanged_UntilItIsAuditedAgain()
+    {
+        AddLegacy(Listed, Rows(Bucket).Concat(Rows(Bucket + 1)).ToArray());
+        AddLegacy(Delisted, Rows(Bucket).ToArray());
+        await NewAudit().Run();
+        Assert.That(Marker.Blobs, Is.EqualTo(3));
+        string Aged() { var marker = Marker; marker.Completed = DateTime.UtcNow.AddHours(-3); return marker.Serialise(); }
+
+        Archive(Listed, Bucket + 1, Rows(Bucket + 1).Take(2));
+        Assert.That(await GateDrops(Aged()), Is.False);
+
+        redisKeys.TryRemove(LegacyTableAudit.CompleteKey, out _);
+        await NewAudit().Run();
+        Assert.That((Marker.AddedRows, Marker.Blobs), Is.EqualTo((1L, 3L)));
+        store.VersionsUnreadable = true;
+        Assert.That(await GateDrops(Aged()), Is.False, "a failed check is no proof");
+        store.VersionsUnreadable = false;
+        auditedBlobs.TryRemove($"{Delisted}:{Bucket}", out var version);
+        Assert.That(await GateDrops(Aged()), Is.False, "a blob without recorded version");
+        auditedBlobs[$"{Delisted}:{Bucket}"] = version;
+        Assert.That(await GateDrops(Aged()), Is.True);
+    }
+
+    [Test]
+    public async Task NewAudit_ForgetsTheBlobsOfTheLastOne()
+    {
+        AddLegacy(Listed, Rows(Bucket).ToArray());
+        auditedBlobs["GONE:3"] = "v0";
+        await NewAudit().Run();
+        Assert.That(auditedBlobs.Keys, Is.EqualTo(new[] { $"{Listed}:{Bucket}" }));
     }
 
     [Test]

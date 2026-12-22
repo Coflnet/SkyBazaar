@@ -34,7 +34,7 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
         /// </summary>
         Task<bool> TryWriteBlobAsync(ArchivedMinuteBlock block, string expectedETag, CancellationToken cancellationToken = default);
 
-        /// <summary>True if the blob for (productId, bucketId) already exists in cold storage.</summary>
-        Task<bool> BlobExistsAsync(string productId, int bucketId, CancellationToken cancellationToken = default);
+        /// <summary>Version of the stored blob without reading its content, comparable with <see cref="ArchivedMinuteBlock.ETag"/>; null if there is none.</summary>
+        Task<string> ReadETagAsync(string productId, int bucketId, CancellationToken cancellationToken = default);
     }
 }
