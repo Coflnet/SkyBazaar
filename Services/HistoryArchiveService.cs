@@ -551,6 +551,11 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
                     logger.LogError("HISTORY_ARCHIVE:DROP_LEGACY_TABLE=true but the audit no longer describes the archive: {Reason}; not dropping the legacy table. Delete {Key} to audit again.", changed, LegacyTableAudit.CompleteKey);
                     return;
                 }
+                if (await bazaar.GetLegacyTableIdAsync().ConfigureAwait(false) != proof.TableId)
+                {
+                    logger.LogWarning("Legacy table identity changed during archive verification; not dropping it.");
+                    return;
+                }
                 logger.LogWarning("HISTORY_ARCHIVE:DROP_LEGACY_TABLE=true and the audit of {Completed:O} found all {Rows} rows of {Partitions} partitions archived; dropping legacy table QuickStatusMin now.", proof.Completed, proof.Rows, proof.Partitions);
                 await bazaar.DropLegacyMinuteTableAsync().ConfigureAwait(false);
                 await db.StringSetAsync(LegacyDroppedMarker, DateTime.UtcNow.ToString("O")).ConfigureAwait(false);

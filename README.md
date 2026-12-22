@@ -79,6 +79,9 @@ window leave the audit incomplete until the readers can retrieve them from the a
 
 **3. Drop**
 
+Run the audit from one owner against the same table and archive throughout. During the final gate, keep
+legacy-table DDL and writes and other archive writers paused.
+
 Set `HISTORY_ARCHIVE__DROP_LEGACY_TABLE=true`. After the start delay of the next process the table is dropped if a
 complete sweep and a clean audit are recorded. The audit counts only for the table with the same id, the same R2
 endpoint, bucket, prefix and hot retention window, at `ALL`, with all 1024 ranges listed, and once it is two hours old: until then another pod

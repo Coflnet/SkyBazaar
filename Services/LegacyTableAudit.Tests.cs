@@ -717,6 +717,14 @@ public class LegacyTableAuditTests
     }
 
     [Test]
+    public async Task Gate_RefusesTableRecreatedDuringBlobVerification()
+    {
+        var proof = Proof();
+        store.OnVersionRead = () => session.LegacyId = Guid.NewGuid();
+        Assert.That(await GateDrops(proof.Serialise()), Is.False);
+    }
+
+    [Test]
     public async Task Restart_InvalidatesPreviousProofBeforeScanning()
     {
         redisKeys[LegacyTableAudit.CompleteKey] = Proof().Serialise();
