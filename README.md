@@ -38,6 +38,9 @@ audit reads the table itself and is the proof the drop requires.
 
 Images from before the audit write blobs without looking at what another instance wrote, and can take audited rows out again.
 
+Before rolling out or rolling back the image, apply `HISTORY_ARCHIVE__DELETE_ARCHIVED=false` separately.
+Wait for archive writers using the previous setting to drain before changing the image.
+
 1. Deploy this version with the audit off and wait until no pod with an older image is left.
 2. Only then switch the audit on, as a separate configuration rollout. It has to start without progress: the Redis keys
    `bazaar_archive:legacy_audit:state` and `bazaar_archive:legacy_audit:complete` must not exist.

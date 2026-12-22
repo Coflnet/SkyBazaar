@@ -548,7 +548,7 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
                 var changed = await LegacyTableAudit.FindChangedBlobsAsync(db, blobStore, proof, cancellationToken).ConfigureAwait(false);
                 if (changed != null)
                 {
-                    logger.LogError("HISTORY_ARCHIVE:DROP_LEGACY_TABLE=true but the audit no longer describes the archive: {Reason}; not dropping the legacy table. Delete {Key} to audit again.", changed, LegacyTableAudit.CompleteKey);
+                    logger.LogError("HISTORY_ARCHIVE:DROP_LEGACY_TABLE=true but the audit no longer describes the archive: {Reason}; not dropping the legacy table. Delete {StateKey} and {CompleteKey} to audit again.", changed, LegacyTableAudit.StateKey, LegacyTableAudit.CompleteKey);
                     return;
                 }
                 if (await bazaar.GetLegacyTableIdAsync().ConfigureAwait(false) != proof.TableId)
