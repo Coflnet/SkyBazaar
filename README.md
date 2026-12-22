@@ -28,6 +28,51 @@ There are currently no configuration options.
   (first time persisted as fully filled, null if unknown), without player names. Cluster-internal: no ingress or
   SkyApi route forwards `/OrderBook`.
 
+## Dropping the legacy 5-minute table (`QuickStatusMin`)
+
+Nothing writes to `QuickStatusMin` any more; it only serves reads the R2 archive should answer as well. The archive sweep
+alone does not prove that: it covers products of the current live state and stops after a run of empty buckets. The
+audit reads the table itself and is the proof the drop requires.
+
+**1. Switch the audit on** (needs `HISTORY_ARCHIVE__ENABLED=true` and a working R2 configuration)
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `HISTORY_ARCHIVE__LEGACY_AUDIT_ENABLED` | `false` | Runs the audit in the idle time between two archive sweeps |
+| `HISTORY_ARCHIVE__LEGACY_AUDIT_CONSISTENCY` | `ALL` | Read consistency. Only `ALL` counts as proof: it needs every replica and sees rows that only one of them has |
+| `HISTORY_ARCHIVE__LEGACY_AUDIT_PARTITION_PAUSE_MS` | `500` | Throttle: pause after each (product, quarter) partition |
+
+It walks the token ring in 1024 ranges, lists the partitions that exist and compares each row (timestamp and all values,
+order books byte by byte) with the blob of its 30-day bucket. Missing or less complete rows are merged into the blob,
+written, read back and compared again. The archive keeps one row per 5-minute window, so a row that lost against an at
+least equally good row of its window is counted as `superseded`, not as a difference. The audit sends no writes to
+Scylla; reads at `ALL` can trigger read repair there. Progress is stored after every range in Redis
+(`bazaar_archive:legacy_audit:v1:state`), a restart repeats at most one range.
+
+**2. Check the result**
+
+- Progress: `sky_bazaar_legacy_audit_ranges_open`, `sky_bazaar_legacy_audit_rows{result="ok|superseded|missing|mismatched|unresolved"}`,
+  `sky_bazaar_legacy_audit_repaired_buckets`, `sky_bazaar_legacy_audit_errors` and the log lines starting with `Legacy audit`.
+- Done: `sky_bazaar_legacy_audit_complete_timestamp` > 0, log `Legacy audit complete`, and Redis `bazaar_archive:legacy_audit:v1:complete`
+  holds the time and counts. Check that partitions and rows are plausible and look at `superseded`: those rows are gone after the drop.
+- Ranges with errors (a node down, R2 timeouts) are scanned again after the next sweep. After three such ranges in a row
+  the audit pauses until then.
+- `unresolved` rows withhold the marker. The log names product and bucket: the archived and the legacy row differ and
+  neither is better (same time and sample count, or one has more samples and the other the order books), so nothing was overwritten.
+  Decide by hand which one is right.
+- To audit again, delete both Redis keys.
+
+**3. Drop**
+
+Set `HISTORY_ARCHIVE__DROP_LEGACY_TABLE=true`. After the start delay of the next process the table is dropped if a complete sweep and
+a clean `ALL` audit are recorded. Otherwise the log says `not dropping the legacy table` with the missing Redis key, and
+reads keep using it. Whether a reader uses the table depends on whether it exists, not on this setting, so the setting can be
+removed afterwards. If the table is dropped by hand, restart the service.
+
+After the drop R2 is the only copy: while it is unreachable, history older than the hot window is missing from the answers. Scylla
+keeps an automatic `pre-drop` snapshot on every node, and the disk space with it, until `nodetool clearsnapshot`
+removes it. That snapshot is also the way back.
+
 ## External CQL TLS preparation
 
 Core 0.7.5 handles the existing `CASSANDRA` registration. To opt in, set

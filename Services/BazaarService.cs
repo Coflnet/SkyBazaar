@@ -45,7 +45,7 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
         ISession _session;
         private readonly IBlobHistoryStore blobStore;
         private readonly int retentionHotDays;
-        private readonly bool legacyMinuteTableDropped;
+        private volatile LegacyTableState legacyMinuteTable = LegacyTableState.Unknown;
         /// <summary>
         /// <inheritdoc/>
         /// </summary>
@@ -95,9 +95,61 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
             this.blobStore = blobStore;
             if (!int.TryParse(config["HISTORY_ARCHIVE:RETENTION_HOT_DAYS"], out retentionHotDays) || retentionHotDays <= 0)
                 retentionHotDays = 30;
-            // When the legacy QuickStatusMin table has been (or will be) dropped, the read path
-            // must stop hitting it. Flag is set in config; matches HistoryArchiveService's drop guard.
-            legacyMinuteTableDropped = bool.TryParse(config["HISTORY_ARCHIVE:DROP_LEGACY_TABLE"], out var dropped) && dropped;
+        }
+
+        private enum LegacyTableState { Unknown, Present, Dropped }
+
+        /// <summary>
+        /// False once <c>QuickStatusMin</c> no longer exists. The database is asked once per process instead of the drop setting,
+        /// because a requested drop can be refused and the setting can be removed after the drop. Unclear answers count as present.
+        /// </summary>
+        internal async Task<bool> HasLegacyMinuteTableAsync()
+        {
+            var known = legacyMinuteTable;
+            if (known != LegacyTableState.Unknown)
+                return known == LegacyTableState.Present;
+            var found = await QueryLegacyTableStateAsync().ConfigureAwait(false);
+            // a drop that ran while the query was in flight wins
+            var previous = Interlocked.CompareExchange(ref legacyMinuteTable, found, LegacyTableState.Unknown);
+            return (previous == LegacyTableState.Unknown ? found : previous) != LegacyTableState.Dropped;
+        }
+
+        private async Task<LegacyTableState> QueryLegacyTableStateAsync()
+        {
+            try
+            {
+                var legacy = TABLE_NAME_MINUTES_LEGACY.ToLowerInvariant();
+                var current = TABLE_NAME_MINUTES.ToLowerInvariant();
+                var rows = await _session.ExecuteAsync(new SimpleStatement(
+                    "SELECT table_name FROM system_schema.tables WHERE keyspace_name = ? AND table_name IN (?, ?)", _session.Keyspace, legacy, current)).ConfigureAwait(false);
+                var names = rows.Select(r => r.GetValue<string>("table_name")).ToHashSet();
+                if (names.Contains(legacy))
+                    return LegacyTableState.Present;
+                // without the current table in the answer the keyspace is wrong or not set up yet, which proves nothing
+                return names.Contains(current) ? LegacyTableState.Dropped : LegacyTableState.Unknown;
+            }
+            catch (Exception e)
+            {
+                logger?.LogWarning(e, "Could not check whether {Table} exists; treating it as present", TABLE_NAME_MINUTES_LEGACY);
+                return LegacyTableState.Unknown;
+            }
+        }
+
+        /// <summary>Drops the legacy table. Reads stop using it before the statement runs; if it fails the next read asks the database again.</summary>
+        internal async Task DropLegacyMinuteTableAsync()
+        {
+            legacyMinuteTable = LegacyTableState.Dropped;
+            try
+            {
+                // the automatic snapshot of a big table can outlast the default client timeout
+                var drop = new SimpleStatement("DROP TABLE IF EXISTS " + TABLE_NAME_MINUTES_LEGACY).SetReadTimeoutMillis(5 * 60 * 1000);
+                await _session.ExecuteAsync(drop).ConfigureAwait(false);
+            }
+            catch
+            {
+                legacyMinuteTable = LegacyTableState.Unknown;
+                throw;
+            }
         }
 
         internal async Task NewPull(int i, BazaarPull bazaar)
@@ -321,7 +373,7 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
             await Task.WhenAll(workers);
         }
 
-        private static async Task NewMethod(ISession session, DateTime startDate, TimeSpan length, string itemId)
+        private async Task NewMethod(ISession session, DateTime startDate, TimeSpan length, string itemId)
         {
             Console.WriteLine("doing: " + itemId);
             await AggregateMinutes(session, startDate, length, itemId, DateTime.UtcNow);
@@ -376,7 +428,7 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
             }
         }
 
-        private static async Task AggregateHours(ISession session, DateTime startDate, string itemId)
+        internal async Task AggregateHours(ISession session, DateTime startDate, string itemId)
         {
             await AggregateMinutesData(session, startDate, TimeSpan.FromHours(4), itemId, GetSplitHoursTable(session), async (a, b, c, d) =>
             {
@@ -526,11 +578,13 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
             return new(HistoryAggregation.Aggregate(children, children[0].TimeStamp));
         }
 
-        private static async Task<SplitAggregatedQuickStatus> CreateBlockAggregated(ISession session, string itemId, DateTime detailedStart, DateTime detailedEnd, Table<FifteenDayAggregatedQuickStatus> startingTable)
+        private async Task<SplitAggregatedQuickStatus> CreateBlockAggregated(ISession session, string itemId, DateTime detailedStart, DateTime detailedEnd, Table<FifteenDayAggregatedQuickStatus> startingTable)
         {
             var block = await LoadMinuteAggregateRange(startingTable, itemId, detailedStart, detailedEnd).ConfigureAwait(false);
-            if (block.Count == 0)
+            if (block.Count == 0 && await HasLegacyMinuteTableAsync().ConfigureAwait(false))
                 return await CreateBlockAggregated(session, itemId, detailedStart, detailedEnd, GetLegacySplitMinutesTable(session)).ConfigureAwait(false);
+            if (block.Count == 0)
+                return null; // no data for this
             var children = block.Cast<AggregatedQuickStatus>().ToList();
             return new SplitAggregatedQuickStatus(HistoryAggregation.Aggregate(children, children[0].TimeStamp));
         }
@@ -626,7 +680,7 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
         internal async Task<List<AggregatedQuickStatus>> LoadLegacyMinuteRowsAsync(string productId, DateTime start, DateTime end)
         {
             var collected = new List<AggregatedQuickStatus>();
-            if (legacyMinuteTableDropped)
+            if (!await HasLegacyMinuteTableAsync().ConfigureAwait(false))
                 return collected;
             var table = GetLegacySplitMinutesTable(_session);
             foreach (var quarter in GetQuarterIdsDescending(start, end).Reverse())
@@ -638,6 +692,39 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
             }
             collected.Sort((a, b) => a.TimeStamp.CompareTo(b.TimeStamp));
             return collected;
+        }
+
+        /// <summary>
+        /// Partition keys of the legacy table in one slice of the token ring. Raw CQL because LINQ has no BYPASS CACHE, which keeps
+        /// the full scan from evicting the row cache of the live tables.
+        /// </summary>
+        internal async Task<List<(string ProductId, short QuarterId)>> ListLegacyPartitionsAsync(LegacyTokenRange range, ConsistencyLevel consistency, CancellationToken ct)
+        {
+            var result = new List<(string, short)>();
+            byte[] pagingState = null;
+            do
+            {
+                ct.ThrowIfCancellationRequested();
+                var statement = new SimpleStatement(range.PartitionQuery(TABLE_NAME_MINUTES_LEGACY), range.Start, range.End)
+                    .SetConsistencyLevel(consistency).SetPageSize(DEPTH_EXPORT_PAGE_SIZE).SetAutoPage(false);
+                if (pagingState != null)
+                    statement.SetPagingState(pagingState);
+                var page = await _session.ExecuteAsync(statement).ConfigureAwait(false);
+                result.AddRange(page.Select(r => (r.GetValue<string>("productid"), r.GetValue<short>("quaterid"))));
+                pagingState = page.PagingState;
+            }
+            while (pagingState != null && pagingState.Length != 0);
+            return result;
+        }
+
+        /// <summary>Every row of one legacy partition, whatever its timestamp says (raw CQL for BYPASS CACHE, see <see cref="ListLegacyPartitionsAsync"/>).</summary>
+        internal async Task<List<AggregatedQuickStatus>> LoadLegacyPartitionAsync(string productId, short quarterId, ConsistencyLevel consistency, CancellationToken ct)
+        {
+            var rows = new List<AggregatedQuickStatus>();
+            var query = "SELECT * FROM " + TABLE_NAME_MINUTES_LEGACY + " where ProductId = ? and QuaterId = ? BYPASS CACHE";
+            await foreach (var row in FetchPaged<SplitAggregatedQuickStatus>(new Mapper(_session), query, consistency, ct, productId, quarterId).ConfigureAwait(false))
+                rows.Add(row);
+            return rows;
         }
 
         private async Task<List<AggregatedQuickStatus>> LoadMinuteHistory(ISession session, string productId, DateTime start, DateTime end, int count, ConsistencyLevel? consistency = null)
@@ -686,7 +773,7 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
             {
                 if (results.Count >= count)
                     break;
-                if (legacyMinuteTableDropped)
+                if (!await HasLegacyMinuteTableAsync().ConfigureAwait(false))
                     break; // Legacy table no longer exists; do not issue queries against it.
                 var remaining = count - results.Count;
                 var loaded = await mapper.FetchAsync<SplitAggregatedQuickStatus>(CreateReadCql("SELECT * FROM " + TABLE_NAME_MINUTES_LEGACY
@@ -1134,14 +1221,14 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
             LastSuccessfullDB = DateTime.UtcNow;
         }
 
-        private static async IAsyncEnumerable<T> FetchPaged<T>(Mapper mapper, string query, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct, params object[] values)
+        private static async IAsyncEnumerable<T> FetchPaged<T>(Mapper mapper, string query, ConsistencyLevel consistency, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct, params object[] values)
         {
             byte[] pagingState = null;
             do
             {
                 ct.ThrowIfCancellationRequested();
                 var state = pagingState;
-                var cql = CreateReadCql(query, ConsistencyLevel.Quorum, values);
+                var cql = CreateReadCql(query, consistency, values);
                 cql.WithOptions(o => { o.SetPageSize(DEPTH_EXPORT_PAGE_SIZE); if (state != null) o.SetPagingState(state); });
                 var page = await mapper.FetchPageAsync<T>(cql).ConfigureAwait(false);
                 foreach (var row in page)
@@ -1155,11 +1242,11 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
             [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
         {
             var mapper = new Mapper(session);
-            if (!legacyMinuteTableDropped)
+            if (await HasLegacyMinuteTableAsync().ConfigureAwait(false))
             {
                 for (var quarter = SplitAggregatedQuickStatus.GetQuarterId(start); quarter <= SplitAggregatedQuickStatus.GetQuarterId(end.AddTicks(-1)); quarter++)
                     await foreach (var row in FetchPaged<SplitAggregatedQuickStatus>(mapper, "SELECT * FROM " + TABLE_NAME_MINUTES_LEGACY
-                        + " where ProductId = ? and TimeStamp > ? and TimeStamp <= ? and QuaterId = ? Order by Timestamp ASC", ct, productId, start, end, (short)quarter).ConfigureAwait(false))
+                        + " where ProductId = ? and TimeStamp > ? and TimeStamp <= ? and QuaterId = ? Order by Timestamp ASC", ConsistencyLevel.Quorum, ct, productId, start, end, (short)quarter).ConfigureAwait(false))
                         yield return DepthSnapshot.From(row);
             }
 
@@ -1190,7 +1277,7 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
 
             foreach (var bucketId in GetFifteenDayBucketIdsDescending(start, end).Reverse())
                 await foreach (var row in FetchPaged<FifteenDayAggregatedQuickStatus>(mapper, "SELECT * FROM " + TABLE_NAME_MINUTES
-                    + " where ProductId = ? and TimeStamp > ? and TimeStamp <= ? and BucketId = ? Order by Timestamp ASC", ct, productId, start, end, bucketId).ConfigureAwait(false))
+                    + " where ProductId = ? and TimeStamp > ? and TimeStamp <= ? and BucketId = ? Order by Timestamp ASC", ConsistencyLevel.Quorum, ct, productId, start, end, bucketId).ConfigureAwait(false))
                     yield return DepthSnapshot.From(row);
         }
 

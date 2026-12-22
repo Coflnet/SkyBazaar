@@ -366,6 +366,18 @@ public class HistoryArchiveServiceTests
         Assert.That(blobs[Bucket].SerialisedBuyOrders, Is.Not.Null);
     }
 
+    /// <summary>After the legacy table is dropped only the blob has its rows, a rewrite for a hot row must not lose them.</summary>
+    [Test]
+    public async Task ProcessBucket_RewriteKeepsRowsOnlyTheBlobHas()
+    {
+        var fromLegacy = Rows(Bucket);
+        blobs[Bucket] = ArchivedMinuteBlock.FromRows(Product, Bucket, fromLegacy);
+        service.Hot[Bucket] = new() { Row(fromLegacy[0].TimeStamp.AddSeconds(5), count: 1), Row(fromLegacy[^1].TimeStamp.AddHours(1)) };
+        var outcome = await service.Process(Bucket, TooEarlyNow(Bucket), Options(legacyDropped: true), db.Object);
+        Assert.That(outcome, Is.EqualTo(BucketOutcome.Archived));
+        Assert.That(blobs[Bucket].ToRows().Select(r => r.TimeStamp), Is.EqualTo(fromLegacy.Select(r => r.TimeStamp).Append(service.Hot[Bucket][1].TimeStamp)));
+    }
+
     [Test]
     public async Task ProcessBucket_IgnoresV1DoneMarker()
     {
@@ -652,5 +664,21 @@ public class HistoryArchiveServiceTests
         Assert.That(svc.Messages.Any(m => m.Contains("problems=0")), Is.False);
         Assert.That(svc.Messages.Any(m => m.Contains("Archive sweep complete (problems=")), Is.True);
         Assert.That(svc.Markers.ContainsKey("bazaar_archive:v2:sweep_complete"), Is.False);
+    }
+
+    [Test]
+    public async Task LegacyAudit_RunsAfterTheSweep_OnlyWhenEnabled()
+    {
+        var off = new SweepService(Names(1), new());
+        await off.RunSweepAsync();
+        Assert.That(off.Messages.Any(m => m.StartsWith("Legacy audit")), Is.False);
+
+        // the mocked database answers nothing, so the audit pauses after its first failing ranges
+        var on = new SweepService(Names(1), new() { ["HISTORY_ARCHIVE:LEGACY_AUDIT_ENABLED"] = "true" });
+        await on.StartAsync(CancellationToken.None);
+        Assert.That(() => on.Messages.Any(m => m.StartsWith("Legacy audit paused")), Is.True.After(10_000, 20));
+        await on.StopAsync(CancellationToken.None);
+        Assert.That(on.Markers.ContainsKey(LegacyTableAudit.StateKey), Is.True);
+        Assert.That(on.Markers.ContainsKey(LegacyTableAudit.CompleteKey), Is.False);
     }
 }
