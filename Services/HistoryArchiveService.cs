@@ -530,7 +530,7 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
                 logger.LogWarning("HISTORY_ARCHIVE:DROP_LEGACY_TABLE=true but no complete archive sweep is recorded ({Key}); not dropping the legacy table.", SweepCompleteKey);
                 return;
             }
-            var target = new LegacyAuditTarget(await bazaar.GetLegacyTableIdAsync().ConfigureAwait(false), blobStore.Location, ConsistencyLevel.All);
+            var target = new LegacyAuditTarget(await bazaar.GetLegacyTableIdAsync().ConfigureAwait(false), blobStore.Location, bazaar.RetentionHotDays);
             var proof = await LegacyTableAudit.ReadProofAsync(db, target).ConfigureAwait(false);
             if (proof == null)
             {

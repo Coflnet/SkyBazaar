@@ -48,7 +48,6 @@ an older image after the drop: its archive sweep can thin out blobs again, and t
 | Setting | Default | Meaning |
 |---|---|---|
 | `HISTORY_ARCHIVE__LEGACY_AUDIT_ENABLED` | `false` | Runs the audit in the idle time between two archive sweeps |
-| `HISTORY_ARCHIVE__LEGACY_AUDIT_CONSISTENCY` | `ALL` | Read consistency. Only `ALL` counts as proof: it needs every replica and sees rows that only one of them has |
 | `HISTORY_ARCHIVE__LEGACY_AUDIT_PARTITION_PAUSE_MS` | `500` | Throttle: pause after each (product, quarter) partition |
 
 It walks the token ring in 1024 ranges, lists the partitions that exist and compares each row (exact time and all
@@ -58,7 +57,9 @@ blob is read back and has to hold the earlier archived rows and the table's rows
 it still has the version they read (`If-Match`/`If-None-Match`), otherwise they merge again. The audit sends no writes
 to Scylla; reads at `ALL` can trigger read repair there. Progress is stored after every range in Redis
 (`bazaar_archive:legacy_audit:state`), a restart repeats at most one range. The verified version (ETag) of every blob is
-kept in the hash `bazaar_archive:legacy_audit:blobs`, which a new audit clears itself.
+kept in the hash `bazaar_archive:legacy_audit:blobs`. The completion marker binds that exact list of versions,
+and restarting an audit invalidates the marker and clears the previous manifest. Rows inside the configured hot retention
+window leave the audit incomplete until the readers can retrieve them from the archive.
 
 **2. Check the result**
 
@@ -80,7 +81,7 @@ kept in the hash `bazaar_archive:legacy_audit:blobs`, which a new audit clears i
 
 Set `HISTORY_ARCHIVE__DROP_LEGACY_TABLE=true`. After the start delay of the next process the table is dropped if a
 complete sweep and a clean audit are recorded. The audit counts only for the table with the same id, the same R2
-endpoint, bucket and prefix, at `ALL`, with all 1024 ranges listed, and once it is two hours old: until then another pod
+endpoint, bucket, prefix and hot retention window, at `ALL`, with all 1024 ranges listed, and once it is two hours old: until then another pod
 can answer from a blob it cached earlier. Right before the drop the version of every audited blob is compared with the
 recorded one; if one was changed, by whatever writer, the drop is refused and the audit has to run again. Otherwise the
 log says `not dropping the legacy table` with the reason, and reads keep using it; restart the service to try again.

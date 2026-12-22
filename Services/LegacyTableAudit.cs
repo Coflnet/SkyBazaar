@@ -2,6 +2,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
 using Cassandra;
@@ -9,7 +10,6 @@ using Coflnet.Sky.SkyBazaar.Models;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using Newtonsoft.Json;
-using Newtonsoft.Json.Converters;
 using StackExchange.Redis;
 
 namespace Coflnet.Sky.SkyAuctionTracker.Services;
@@ -27,8 +27,8 @@ internal readonly record struct LegacyTokenRange(int Index, int Count)
         => $"SELECT DISTINCT productid, quaterid FROM {table} WHERE token(productid, quaterid) {(Index == 0 ? ">=" : ">")} ? AND token(productid, quaterid) <= ? BYPASS CACHE";
 }
 
-/// <summary>What an audit is about: exactly this table (its id changes when it is recreated), this archive and this read consistency.</summary>
-internal sealed record LegacyAuditTarget(Guid? TableId, string ArchiveLocation, ConsistencyLevel Consistency);
+/// <summary>What an audit is about: exactly this table (its id changes when it is recreated), this archive and this reader retention window.</summary>
+internal sealed record LegacyAuditTarget(Guid? TableId, string ArchiveLocation, int RetentionHotDays);
 
 /// <summary>
 /// Progress of the audit; the same document with <see cref="Completed"/> set is the marker the drop gate requires.
@@ -38,14 +38,14 @@ internal sealed record LegacyAuditTarget(Guid? TableId, string ArchiveLocation, 
 internal sealed class LegacyAuditState
 {
     /// <summary>Bump when the audit checks something else than before; older progress and markers are ignored then.</summary>
-    internal const int CurrentVersion = 3;
+    internal const int CurrentVersion = 4;
     private static readonly JsonSerializerSettings strict = new() { MissingMemberHandling = MissingMemberHandling.Error };
 
     public int Version { get; set; }
     public Guid TableId { get; set; }
     public string ArchiveLocation { get; set; }
-    [JsonConverter(typeof(StringEnumConverter))]
-    public ConsistencyLevel Consistency { get; set; }
+    public int RetentionHotDays { get; set; }
+    public string BlobVersionDigest { get; set; } = "";
     public DateTime Started { get; set; }
     [JsonProperty(Required = Required.AllowNull)]
     public DateTime? Completed { get; set; }
@@ -70,7 +70,7 @@ internal sealed class LegacyAuditState
 
     public static LegacyAuditState Start(LegacyAuditTarget target) => new()
     {
-        Version = CurrentVersion, TableId = target.TableId.Value, ArchiveLocation = target.ArchiveLocation, Consistency = target.Consistency,
+        Version = CurrentVersion, TableId = target.TableId.Value, ArchiveLocation = target.ArchiveLocation, RetentionHotDays = target.RetentionHotDays,
         RangeCount = LegacyTableAudit.RangeCount, Started = DateTime.UtcNow
     };
 
@@ -85,11 +85,11 @@ internal sealed class LegacyAuditState
     }
 
     public bool IsAbout(LegacyAuditTarget target) => Version == CurrentVersion && RangeCount == LegacyTableAudit.RangeCount
-        && TableId == target.TableId && !string.IsNullOrEmpty(ArchiveLocation) && ArchiveLocation == target.ArchiveLocation && Consistency == target.Consistency;
+        && TableId == target.TableId && !string.IsNullOrEmpty(ArchiveLocation) && ArchiveLocation == target.ArchiveLocation && RetentionHotDays == target.RetentionHotDays;
 
     /// <summary>True if every range of the ring was found completely archived.</summary>
     [JsonIgnore]
-    public bool IsComplete => Completed != null && Blobs > 0 && Partitions > 0 && Rows >= Partitions && FailedRanges.Count == 0 && Unresolved == 0 && Errors == 0
+    public bool IsComplete => Completed != null && !string.IsNullOrEmpty(BlobVersionDigest) && Blobs > 0 && Partitions > 0 && Rows >= Partitions && FailedRanges.Count == 0 && Unresolved == 0 && Errors == 0
         && CleanRanges.Order().SequenceEqual(Enumerable.Range(0, RangeCount));
 
     /// <summary>Parses a stored document; null if there is none, or if a field is missing or unknown.</summary>
@@ -132,7 +132,6 @@ internal class LegacyTableAudit
     private readonly IConnectionMultiplexer redis;
     private readonly ILogger logger;
     private readonly bool enabled;
-    private readonly ConsistencyLevel consistency;
     private readonly int partitionPauseMs;
 
     private static readonly Prometheus.Counter auditedRows = Prometheus.Metrics.CreateCounter("sky_bazaar_legacy_audit_rows", "Rows of QuickStatusMin compared with the archive by result",
@@ -150,19 +149,14 @@ internal class LegacyTableAudit
         this.redis = redis;
         this.logger = logger;
         enabled = bool.TryParse(config["HISTORY_ARCHIVE:LEGACY_AUDIT_ENABLED"], out var on) && on;
-        consistency = ParseConsistency(config["HISTORY_ARCHIVE:LEGACY_AUDIT_CONSISTENCY"]);
         partitionPauseMs = int.TryParse(config["HISTORY_ARCHIVE:LEGACY_AUDIT_PARTITION_PAUSE_MS"], out var pause) ? Math.Max(0, pause) : 500;
     }
-
-    /// <summary>Accepts <c>LOCAL_QUORUM</c> and <c>LocalQuorum</c>; anything unknown means ALL, the only level that counts as proof.</summary>
-    internal static ConsistencyLevel ParseConsistency(string value)
-        => Enum.TryParse<ConsistencyLevel>(value?.Replace("_", ""), true, out var parsed) && Enum.IsDefined(parsed) ? parsed : ConsistencyLevel.All;
 
     /// <summary>The stored completion marker if it proves that this archive holds everything of this table, otherwise null.</summary>
     internal static async Task<LegacyAuditState> ReadProofAsync(IDatabase db, LegacyAuditTarget target)
     {
         var marker = LegacyAuditState.Parse(await db.StringGetAsync(CompleteKey).ConfigureAwait(false));
-        return target.TableId != null && target.Consistency == ConsistencyLevel.All && marker?.IsAbout(target) == true && marker.IsComplete ? marker : null;
+        return target.TableId != null && marker?.IsAbout(target) == true && marker.IsComplete ? marker : null;
     }
 
     /// <summary>
@@ -174,6 +168,8 @@ internal class LegacyTableAudit
         var audited = await db.HashGetAllAsync(BlobsKey).ConfigureAwait(false);
         if (audited.Length != proof.Blobs)
             return $"{audited.Length} instead of {proof.Blobs} audited blob versions are recorded";
+        if (Digest(audited) != proof.BlobVersionDigest)
+            return "the recorded blob versions do not match the audit marker";
         var changed = new ConcurrentQueue<string>();
         await Parallel.ForEachAsync(audited, new ParallelOptions { MaxDegreeOfParallelism = ParallelVersionChecks, CancellationToken = ct }, async (blob, token) =>
         {
@@ -182,15 +178,22 @@ internal class LegacyTableAudit
             if (await store.ReadETagAsync(name[..separator], int.Parse(name[(separator + 1)..]), token).ConfigureAwait(false) != blob.Value)
                 changed.Enqueue(name);
         }).ConfigureAwait(false);
-        return changed.IsEmpty ? null : $"{changed.Count} of {audited.Length} audited blobs were changed since, for example {changed.First()}";
+        if (!changed.IsEmpty)
+            return $"{changed.Count} of {audited.Length} audited blobs were changed since, for example {changed.First()}";
+        return await db.StringGetAsync(CompleteKey).ConfigureAwait(false) == proof.Serialise()
+            ? null : "the completion marker changed during the check";
     }
+
+    internal static string Digest(HashEntry[] versions) => Convert.ToHexString(SHA256.HashData(
+        System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(versions.OrderBy(entry => entry.Name.ToString(), StringComparer.Ordinal)
+            .Select(entry => new[] { entry.Name.ToString(), entry.Value.ToString() }))));
 
     /// <summary>Audits token ranges until <paramref name="until"/>, continuing where the last call or process stopped.</summary>
     internal async Task RunAsync(DateTime until, CancellationToken ct)
     {
         if (!enabled)
             return;
-        var target = new LegacyAuditTarget(await bazaar.GetLegacyTableIdAsync().ConfigureAwait(false), blobStore.Location, consistency);
+        var target = new LegacyAuditTarget(await bazaar.GetLegacyTableIdAsync().ConfigureAwait(false), blobStore.Location, bazaar.RetentionHotDays);
         if (target.TableId == null)
         {
             logger.LogInformation("Legacy audit skipped: the legacy table is gone or its schema can not be read");
@@ -208,7 +211,8 @@ internal class LegacyTableAudit
         if (state?.IsAbout(target) != true)
         {
             state = LegacyAuditState.Start(target);
-            await db.KeyDeleteAsync(BlobsKey).ConfigureAwait(false);
+            await db.KeyDeleteAsync(new RedisKey[] { CompleteKey, StateKey, BlobsKey }).ConfigureAwait(false);
+            completeTimestamp.Set(0);
         }
         await ScanAsync(db, state, until, ct).ConfigureAwait(false);
         if (state.NextRange() < 0)
@@ -237,13 +241,14 @@ internal class LegacyTableAudit
     {
         if (state.FailedRanges.Count == 0)
         {
-            var recorded = await db.HashLengthAsync(BlobsKey).ConfigureAwait(false);
-            if (recorded != state.Blobs)
+            var versions = await db.HashGetAllAsync(BlobsKey).ConfigureAwait(false);
+            if (versions.Length != state.Blobs)
             {
-                logger.LogError("Legacy audit: {Recorded} blob versions are recorded in {Key} but {Blobs} blobs were audited; marker withheld, starting over", recorded, BlobsKey, state.Blobs);
+                logger.LogError("Legacy audit: {Recorded} blob versions are recorded in {Key} but {Blobs} blobs were audited; marker withheld, starting over", versions.Length, BlobsKey, state.Blobs);
                 await db.KeyDeleteAsync(StateKey).ConfigureAwait(false);
                 return;
             }
+            state.BlobVersionDigest = Digest(versions);
             state.Completed = DateTime.UtcNow;
             await db.StringSetAsync(CompleteKey, state.Serialise()).ConfigureAwait(false);
             await db.KeyDeleteAsync(StateKey).ConfigureAwait(false);
@@ -262,15 +267,15 @@ internal class LegacyTableAudit
     private void ReportCompletion(LegacyAuditState state)
     {
         rangesOpen.Set(0);
-        if (state.IsComplete && state.Consistency == ConsistencyLevel.All)
+        if (state.IsComplete)
             completeTimestamp.Set(new DateTimeOffset(state.Completed.Value).ToUnixTimeSeconds());
         else
-            logger.LogWarning("Legacy audit finished with consistency {Consistency} and {Partitions} partitions, which is no proof for the drop", state.Consistency, state.Partitions);
+            logger.LogWarning("Legacy audit finished with {Partitions} partitions, which is no proof for the drop", state.Partitions);
     }
 
     private void LogSummary(string status, LegacyAuditState s)
-        => logger.LogInformation("Legacy audit {Status}: pass={Pass} table={Table} archive={Archive} consistency={Consistency} rangesClean={Clean}/{Ranges} rangesFailed={Failed} partitions={Partitions} rows={Rows} addedRows={Added} repairedBuckets={Repaired} unresolved={Unresolved} errors={Errors}",
-            status, s.Pass, s.TableId, s.ArchiveLocation, s.Consistency, s.CleanRanges.Count, s.RangeCount, s.FailedRanges.Count, s.Partitions, s.Rows, s.AddedRows, s.RepairedBuckets, s.Unresolved, s.Errors);
+        => logger.LogInformation("Legacy audit {Status}: pass={Pass} table={Table} archive={Archive} rangesClean={Clean}/{Ranges} rangesFailed={Failed} partitions={Partitions} rows={Rows} addedRows={Added} repairedBuckets={Repaired} unresolved={Unresolved} errors={Errors}",
+            status, s.Pass, s.TableId, s.ArchiveLocation, s.CleanRanges.Count, s.RangeCount, s.FailedRanges.Count, s.Partitions, s.Rows, s.AddedRows, s.RepairedBuckets, s.Unresolved, s.Errors);
 
     private async Task AuditRangeAsync(int index, LegacyAuditState state, CancellationToken ct)
     {
@@ -280,7 +285,7 @@ internal class LegacyTableAudit
         var blobs = new HashSet<string>();
         try
         {
-            foreach (var (product, quarter) in await ListPartitionsAsync(new LegacyTokenRange(index, RangeCount), consistency, ct).ConfigureAwait(false))
+            foreach (var (product, quarter) in await ListPartitionsAsync(new LegacyTokenRange(index, RangeCount), ConsistencyLevel.All, ct).ConfigureAwait(false))
             {
                 rows += await AuditPartitionAsync(product, quarter, state, blobs, ct).ConfigureAwait(false);
                 partitions++;
@@ -319,7 +324,7 @@ internal class LegacyTableAudit
         try
         {
             var bucketRows = new List<AggregatedQuickStatus>();
-            await foreach (var row in StreamPartitionAsync(product, quarter, consistency, ct).ConfigureAwait(false))
+            await foreach (var row in StreamPartitionAsync(product, quarter, ConsistencyLevel.All, ct).ConfigureAwait(false))
             {
                 if (bucketRows.Count > 0 && BucketOf(row) != BucketOf(bucketRows[0]))
                 {
@@ -350,10 +355,12 @@ internal class LegacyTableAudit
     private async Task AuditBucketAsync(string product, List<AggregatedQuickStatus> rows, LegacyAuditState state, HashSet<string> blobs, CancellationToken ct)
     {
         var bucket = BucketOf(rows[0]);
-        if (ArchivedMinuteBlock.BucketEnd(bucket) > DateTime.UtcNow)
+        var now = DateTime.UtcNow;
+        var coldCutoff = now.AddDays(-state.RetentionHotDays);
+        if (ArchivedMinuteBlock.BucketEnd(bucket) > now || rows.Any(row => row.TimeStamp >= coldCutoff))
         {
             CountUnresolved(state, rows.Count);
-            logger.LogWarning("Legacy audit: {Product} has {Rows} rows in bucket {Bucket}, which is still open and can not be archived yet", product, rows.Count, bucket);
+            logger.LogWarning("Legacy audit: {Product} has {Rows} rows in bucket {Bucket}, which is still open or contains rows in the reader hot window", product, rows.Count, bucket);
             return;
         }
         var merge = await ArchiveBlobMerger.MergeAsync(blobStore, product, bucket, rows, ct).ConfigureAwait(false)

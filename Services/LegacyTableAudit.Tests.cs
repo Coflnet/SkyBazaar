@@ -79,8 +79,12 @@ public class LegacyTableAuditTests
             => objects[(block.ProductId, block.BucketId)] = ("v" + ++version, MessagePack.MessagePackSerializer.Serialize(block));
 
         public bool VersionsUnreadable;
+        public Action OnVersionRead = () => { };
         public Task<string> ReadETagAsync(string productId, int bucketId, CancellationToken ct = default)
-            => VersionsUnreadable ? throw new TimeoutException() : Task.FromResult(objects.GetValueOrDefault((productId, bucketId)).ETag);
+        {
+            OnVersionRead();
+            return VersionsUnreadable ? throw new TimeoutException() : Task.FromResult(objects.GetValueOrDefault((productId, bucketId)).ETag);
+        }
 
         public List<AggregatedQuickStatus> Rows(string productId, int bucketId) => ReadBlobUncachedAsync(productId, bucketId).Result?.ToRows().ToList() ?? new();
     }
@@ -189,9 +193,9 @@ public class LegacyTableAuditTests
         public Action<string> OnLoad = _ => { };
         public Action<AggregatedQuickStatus> OnRow = _ => { };
 
-        public FakeAudit(LegacyTableAuditTests test, string consistency)
+        public FakeAudit(LegacyTableAuditTests test)
             : base(test.NewBazaar(), test.store, test.redis, Config(("HISTORY_ARCHIVE:LEGACY_AUDIT_ENABLED", "true"),
-                ("HISTORY_ARCHIVE:LEGACY_AUDIT_PARTITION_PAUSE_MS", "0"), ("HISTORY_ARCHIVE:LEGACY_AUDIT_CONSISTENCY", consistency)), NullLogger.Instance)
+                ("HISTORY_ARCHIVE:LEGACY_AUDIT_PARTITION_PAUSE_MS", "0")), NullLogger.Instance)
         {
             this.test = test;
         }
@@ -234,7 +238,7 @@ public class LegacyTableAuditTests
     private BazaarService NewBazaar(params (string, string)[] config)
         => new(Config(config), NullLogger<BazaarService>.Instance, session.Object, store);
 
-    private FakeAudit NewAudit(string consistency = "ALL") => new(this, consistency);
+    private FakeAudit NewAudit() => new(this);
 
     private IConnectionMultiplexer MakeRedis()
     {
@@ -243,16 +247,17 @@ public class LegacyTableAuditTests
             .Returns<RedisKey, CommandFlags>((k, _) => Task.FromResult(redisKeys.TryGetValue(k, out var v) ? (RedisValue)v : RedisValue.Null));
         db.Setup(d => d.KeyExistsAsync(It.IsAny<RedisKey>(), It.IsAny<CommandFlags>()))
             .Returns<RedisKey, CommandFlags>((k, _) => Task.FromResult(redisKeys.ContainsKey(k)));
+        bool DeleteKey(RedisKey key)
+        {
+            if (key == LegacyTableAudit.BlobsKey) auditedBlobs.Clear();
+            return redisKeys.TryRemove(key, out _);
+        }
         db.Setup(d => d.KeyDeleteAsync(It.IsAny<RedisKey>(), It.IsAny<CommandFlags>()))
-            .Returns<RedisKey, CommandFlags>((k, _) =>
-            {
-                if (k == LegacyTableAudit.BlobsKey)
-                    auditedBlobs.Clear();
-                return Task.FromResult(redisKeys.TryRemove(k, out var _));
-            });
+            .Returns<RedisKey, CommandFlags>((key, _) => Task.FromResult(DeleteKey(key)));
+        db.Setup(d => d.KeyDeleteAsync(It.IsAny<RedisKey[]>(), It.IsAny<CommandFlags>()))
+            .Returns<RedisKey[], CommandFlags>((keys, _) => Task.FromResult((long)keys.Count(DeleteKey)));
         db.Setup(d => d.HashSetAsync(LegacyTableAudit.BlobsKey, It.IsAny<RedisValue>(), It.IsAny<RedisValue>(), It.IsAny<When>(), It.IsAny<CommandFlags>()))
             .Returns<RedisKey, RedisValue, RedisValue, When, CommandFlags>((_, f, v, _, _) => { auditedBlobs[f] = v; return Task.FromResult(true); });
-        db.Setup(d => d.HashLengthAsync(LegacyTableAudit.BlobsKey, It.IsAny<CommandFlags>())).Returns(() => Task.FromResult((long)auditedBlobs.Count));
         db.Setup(d => d.HashGetAllAsync(LegacyTableAudit.BlobsKey, It.IsAny<CommandFlags>()))
             .Returns(() => Task.FromResult(auditedBlobs.Select(b => new HashEntry(b.Key, b.Value)).ToArray()));
         db.Setup(d => d.StringSetAsync(It.IsAny<RedisKey>(), It.IsAny<RedisValue>(), It.IsAny<Expiration>(), It.IsAny<ValueCondition>(), It.IsAny<CommandFlags>()))
@@ -555,7 +560,7 @@ public class LegacyTableAuditTests
     }
 
     [Test]
-    public async Task OtherTableArchiveOrConsistency_StartsOver()
+    public async Task OtherTableOrArchive_StartsOver()
     {
         AddLegacy(Listed, Rows(Bucket).ToArray());
         await NewAudit().Run();
@@ -568,11 +573,6 @@ public class LegacyTableAuditTests
             Assert.That((Marker.TableId, Marker.ArchiveLocation), Is.EqualTo((session.LegacyId, store.Location)));
         }
 
-        var weaker = NewAudit("LOCAL_QUORUM");
-        await weaker.Run();
-        Assert.That(weaker.Listed, Has.Count.EqualTo(LegacyTableAudit.RangeCount));
-        await NewArchive(NewBazaar()).MaybeDropLegacyTableAsync(default);
-        Assert.That(session.Tables, Does.Contain("quickstatusmin"), "only ALL is proof");
     }
 
     [Test]
@@ -621,12 +621,13 @@ public class LegacyTableAuditTests
 
     private LegacyAuditState Proof()
     {
-        var proof = LegacyAuditState.Start(new LegacyAuditTarget(session.LegacyId, store.Location, ConsistencyLevel.All));
+        var proof = LegacyAuditState.Start(new LegacyAuditTarget(session.LegacyId, store.Location, 30));
         proof.CleanRanges.AddRange(Enumerable.Range(0, LegacyTableAudit.RangeCount));
         (proof.Completed, proof.Partitions, proof.Rows, proof.Blobs) = (DateTime.UtcNow.AddHours(-3), 1, 1, 1);
         Archive(Listed, Bucket, Rows(Bucket));
         auditedBlobs.Clear();
         auditedBlobs[$"{Listed}:{Bucket}"] = store.ReadETagAsync(Listed, Bucket).Result;
+        proof.BlobVersionDigest = LegacyTableAudit.Digest(auditedBlobs.Select(b => new HashEntry(b.Key, b.Value)).ToArray());
         return proof;
     }
 
@@ -663,7 +664,7 @@ public class LegacyTableAuditTests
         {
             s => s.Completed = null, s => s.Completed = DateTime.UtcNow - S3BlobHistoryStore.MaxCacheAge, s => s.Completed = DateTime.UtcNow.AddDays(1), s => s.Unresolved = 1, s => s.Errors = 1, s => s.FailedRanges.Add(1), s => s.Partitions = 0, s => s.Rows = 0, s => s.Blobs = 0, s => s.Blobs = 2,
             s => s.CleanRanges.Remove(77), s => s.CleanRanges[77] = 78, s => s.RangeCount = 1023,
-            s => s.Consistency = ConsistencyLevel.LocalQuorum, s => s.TableId = Guid.NewGuid(), s => s.ArchiveLocation = "r2/other/prefix/", s => s.Version++,
+            s => s.RetentionHotDays++, s => s.TableId = Guid.NewGuid(), s => s.ArchiveLocation = "r2/other/prefix/", s => s.Version++,
         })
         {
             var marker = Proof();
@@ -696,6 +697,45 @@ public class LegacyTableAuditTests
         Assert.That(await GateDrops(Aged()), Is.False, "a blob without recorded version");
         auditedBlobs[$"{Delisted}:{Bucket}"] = version;
         Assert.That(await GateDrops(Aged()), Is.True);
+    }
+
+    [Test]
+    public async Task Gate_RefusesEqualSizedReplacementManifest()
+    {
+        var proof = Proof();
+        Archive(Listed, Bucket, Rows(Bucket).Take(1));
+        auditedBlobs[$"{Listed}:{Bucket}"] = await store.ReadETagAsync(Listed, Bucket);
+        Assert.That(await GateDrops(proof.Serialise()), Is.False);
+    }
+
+    [Test]
+    public async Task Gate_RefusesProofInvalidatedDuringBlobVerification()
+    {
+        var proof = Proof();
+        store.OnVersionRead = () => redisKeys.TryRemove(LegacyTableAudit.CompleteKey, out _);
+        Assert.That(await GateDrops(proof.Serialise()), Is.False);
+    }
+
+    [Test]
+    public async Task Restart_InvalidatesPreviousProofBeforeScanning()
+    {
+        redisKeys[LegacyTableAudit.CompleteKey] = Proof().Serialise();
+        session.LegacyId = Guid.NewGuid();
+        await NewAudit().RunAsync(DateTime.UtcNow, default);
+        Assert.That(Marker, Is.Null);
+        Assert.That(auditedBlobs, Is.Empty);
+    }
+
+    [Test]
+    public async Task RecentlyClosedBucket_WithholdsCompletionWhileItsRowsAreHot()
+    {
+        var recentlyClosed = ArchivedMinuteBlock.GetBucketId(DateTime.UtcNow) - 1;
+        var row = Row(ArchivedMinuteBlock.BucketEnd(recentlyClosed).AddTicks(-1));
+        AddLegacy(Listed, row);
+        Archive(Listed, recentlyClosed, new[] { row });
+        await NewAudit().Run();
+        Assert.That(Marker, Is.Null);
+        Assert.That(State.OpenRanges, Is.EqualTo(1));
     }
 
     [Test]

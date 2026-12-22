@@ -44,7 +44,7 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
         private ILogger<BazaarService> logger;
         ISession _session;
         private readonly IBlobHistoryStore blobStore;
-        private readonly int retentionHotDays;
+        internal int RetentionHotDays { get; }
         private volatile LegacyTableState legacyMinuteTable = LegacyTableState.Unknown;
         /// <summary>
         /// <inheritdoc/>
@@ -93,8 +93,7 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
             this.logger = logger;
             _session = session;
             this.blobStore = blobStore;
-            if (!int.TryParse(config["HISTORY_ARCHIVE:RETENTION_HOT_DAYS"], out retentionHotDays) || retentionHotDays <= 0)
-                retentionHotDays = 30;
+            RetentionHotDays = int.TryParse(config["HISTORY_ARCHIVE:RETENTION_HOT_DAYS"], out var hotDays) && hotDays > 0 ? hotDays : 30;
         }
 
         private enum LegacyTableState { Unknown, Present, Dropped }
@@ -757,7 +756,7 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
             // Cold tier (S3) for time ranges that fall outside the hot-tier retention window.
             if (blobStore != null && blobStore.IsEnabled)
             {
-                var coldCutoff = DateTime.UtcNow.AddDays(-retentionHotDays);
+                var coldCutoff = DateTime.UtcNow.AddDays(-RetentionHotDays);
                 if (start < coldCutoff)
                 {
                     var coldEnd = end < coldCutoff ? end : coldCutoff;
@@ -1271,7 +1270,7 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
 
             if (blobStore != null && blobStore.IsEnabled)
             {
-                var coldCutoff = DateTime.UtcNow.AddDays(-retentionHotDays);
+                var coldCutoff = DateTime.UtcNow.AddDays(-RetentionHotDays);
                 if (start < coldCutoff)
                 {
                     foreach (var bucketId in GetThirtyDayArchiveBucketIdsDescending(start, end < coldCutoff ? end : coldCutoff).Reverse())
