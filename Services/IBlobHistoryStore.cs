@@ -13,6 +13,9 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
         /// <summary>True if cold-tier writes/reads should be attempted (i.e. config is complete).</summary>
         bool IsEnabled { get; }
 
+        /// <summary>Names the storage blobs are kept in (endpoint, bucket and key prefix), so proofs about one archive are not used for another.</summary>
+        string Location { get; }
+
         /// <summary>
         /// Read the archive block for (productId, bucketId). Returns null if the blob does not exist.
         /// Other errors propagate as exceptions.
@@ -21,12 +24,15 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
 
         /// <summary>
         /// Like <see cref="ReadBlobAsync"/> but always GETs from storage, bypassing the in-process cache
-        /// (refreshes the cache afterwards). Used to verify what was actually persisted.
+        /// (refreshes the cache afterwards). Used to verify what was actually persisted; sets <see cref="ArchivedMinuteBlock.ETag"/>.
         /// </summary>
         Task<ArchivedMinuteBlock> ReadBlobUncachedAsync(string productId, int bucketId, CancellationToken cancellationToken = default);
 
-        /// <summary>Write (or overwrite) the archive block for (productId, bucketId).</summary>
-        Task WriteBlobAsync(ArchivedMinuteBlock block, CancellationToken cancellationToken = default);
+        /// <summary>
+        /// Writes the block only if storage still holds the version <paramref name="expectedETag"/> (null = no blob yet).
+        /// False if another writer changed it in between; nothing is written then.
+        /// </summary>
+        Task<bool> TryWriteBlobAsync(ArchivedMinuteBlock block, string expectedETag, CancellationToken cancellationToken = default);
 
         /// <summary>True if the blob for (productId, bucketId) already exists in cold storage.</summary>
         Task<bool> BlobExistsAsync(string productId, int bucketId, CancellationToken cancellationToken = default);

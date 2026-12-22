@@ -259,7 +259,7 @@ public class DailyHistoryRebuildService : BackgroundService
         var hot = await LoadHotRowsAsync(product, bucket, start, end).ConfigureAwait(false);
         var cold = await LoadColdRowsAsync(product, bucket, ct).ConfigureAwait(false);
         var legacy = await LoadLegacyRowsAsync(product, start, end).ConfigureAwait(false);
-        return HistoryArchiveService.MergeForArchive(hot.Concat(cold), legacy);
+        return HistoryArchiveService.MergePerWindow(hot.Concat(cold), legacy);
     }
 
     /// <summary>Hot 15-day table rows (both partitions of the bucket).</summary>

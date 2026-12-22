@@ -58,6 +58,9 @@ namespace Coflnet.Sky.SkyBazaar.Models
         /// <summary>Per-row timestamp deltas in milliseconds since <see cref="FirstTimestampTicks"/> (exceeds int over 30 days). Format v2+.</summary>
         [Key(21)] public long[] TimestampDeltasMs { get; set; }
 
+        /// <summary>Version of the stored object this block was read from; null for blocks that were not read from storage.</summary>
+        [IgnoreMember] public string ETag { get; set; }
+
         /// <summary>Format version written by <see cref="FromRows"/>.</summary>
         public const int CurrentFormatVersion = 2;
 
@@ -88,58 +91,6 @@ namespace Coflnet.Sky.SkyBazaar.Models
         public static (int First, int Second) FifteenDayBucketIds(int archiveBucketId)
         {
             return (archiveBucketId * 2, archiveBucketId * 2 + 1);
-        }
-
-        private static long MsKey(DateTime t) => t.Ticks / TimeSpan.TicksPerMillisecond;
-
-        /// <summary>
-        /// True if this block can stand in for <paramref name="rows"/>: every row's timestamp (ms precision)
-        /// is present, and the block is v2+ unless none of the source rows carries an order book
-        /// (so v1 blobs get rewritten once order books exist).
-        /// </summary>
-        public bool CoversRows(IReadOnlyList<AggregatedQuickStatus> rows)
-        {
-            if (rows == null || rows.Count == 0)
-                return true;
-            if (FormatVersion < 2 && rows.Any(r => r.SerialisedBuyOrders != null || r.SerialisedSellOrders != null))
-                return false;
-            var have = new HashSet<long>();
-            foreach (var r in ToRows())
-                have.Add(MsKey(r.TimeStamp));
-            return rows.All(r => have.Contains(MsKey(r.TimeStamp)));
-        }
-
-        /// <summary>Structural equality used to verify a read-back block against the one that was written.</summary>
-        public bool SameRows(ArchivedMinuteBlock other)
-        {
-            if (other == null)
-                return false;
-            if (FormatVersion != other.FormatVersion || FirstTimestampTicks != other.FirstTimestampTicks)
-                return false;
-            if (!ArrayEq(TimestampDeltasSeconds, other.TimestampDeltasSeconds) || !ArrayEq(TimestampDeltasMs, other.TimestampDeltasMs))
-                return false;
-            if (!ArrayEq(ReferenceId, other.ReferenceId))
-                return false;
-            return BookLengthsEq(SerialisedBuyOrders, other.SerialisedBuyOrders) && BookLengthsEq(SerialisedSellOrders, other.SerialisedSellOrders);
-        }
-
-        private static bool ArrayEq<T>(T[] a, T[] b) where T : IEquatable<T>
-        {
-            if (a == null || b == null)
-                return a == null && b == null;
-            return a.AsSpan().SequenceEqual(b);
-        }
-
-        private static bool BookLengthsEq(byte[][] a, byte[][] b)
-        {
-            if (a == null || b == null)
-                return a == null && b == null;
-            if (a.Length != b.Length)
-                return false;
-            for (var i = 0; i < a.Length; i++)
-                if ((a[i]?.Length ?? -1) != (b[i]?.Length ?? -1))
-                    return false;
-            return true;
         }
 
         /// <summary>Approximate decoded in-memory size, used to bill the in-process cache.</summary>

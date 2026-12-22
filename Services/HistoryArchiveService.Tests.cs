@@ -91,14 +91,14 @@ public class HistoryArchiveServiceTests
 
         store = new Mock<IBlobHistoryStore>();
         store.SetupGet(s => s.IsEnabled).Returns(true);
-        store.Setup(s => s.WriteBlobAsync(It.IsAny<ArchivedMinuteBlock>(), It.IsAny<CancellationToken>()))
-            .Returns<ArchivedMinuteBlock, CancellationToken>((b, _) =>
+        store.Setup(s => s.TryWriteBlobAsync(It.IsAny<ArchivedMinuteBlock>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .Returns<ArchivedMinuteBlock, string, CancellationToken>((b, _, _) =>
             {
                 events.Add("write");
                 if (writeThrows)
                     throw new InvalidOperationException("write failed");
                 blobs[b.BucketId] = RoundTrip(b);
-                return Task.CompletedTask;
+                return Task.FromResult(true);
             });
         store.Setup(s => s.ReadBlobUncachedAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
             .Returns<string, int, CancellationToken>((p, b, _) =>
@@ -185,37 +185,37 @@ public class HistoryArchiveServiceTests
     }
 
     [Test]
-    public void MergeForArchive_DedupesByFiveMinuteWindow_PrefersHigherCountThenHot()
+    public void MergePerWindow_DedupesByFiveMinuteWindow_PrefersHigherCountThenHot()
     {
         var t = new DateTime(2026, 6, 1, 12, 0, 0, DateTimeKind.Utc);
         var hotLowCount = Row(t.AddSeconds(10), count: 2, price: 1);
         var legacyHighCount = Row(t.AddMinutes(1), count: 5, price: 2);
         var hotTie = Row(t.AddMinutes(5), count: 5, price: 3);
         var legacyTie = Row(t.AddMinutes(5).AddSeconds(30), count: 5, price: 4);
-        var merged = HistoryArchiveService.MergeForArchive(new[] { hotLowCount, hotTie }, new[] { legacyHighCount, legacyTie });
+        var merged = HistoryArchiveService.MergePerWindow(new[] { hotLowCount, hotTie }, new[] { legacyHighCount, legacyTie });
         Assert.That(merged, Has.Count.EqualTo(2));
         Assert.That(merged[0].BuyPrice, Is.EqualTo(2));
         Assert.That(merged[1].BuyPrice, Is.EqualTo(3));
     }
 
     [Test]
-    public void MergeForArchive_SortsAscending()
+    public void MergePerWindow_SortsAscending()
     {
         var t = new DateTime(2026, 6, 1, 12, 0, 0, DateTimeKind.Utc);
         var hot = new[] { Row(t.AddMinutes(20)), Row(t) };
         var legacy = new[] { Row(t.AddMinutes(10)), Row(t.AddMinutes(30)) };
-        var merged = HistoryArchiveService.MergeForArchive(hot, legacy);
+        var merged = HistoryArchiveService.MergePerWindow(hot, legacy);
         Assert.That(merged.Select(r => r.TimeStamp), Is.Ordered.Ascending);
         Assert.That(merged, Has.Count.EqualTo(4));
     }
 
     [Test]
-    public void MergeForArchive_PrefersRowWithOrderBooks_OnEqualCount()
+    public void MergePerWindow_PrefersRowWithOrderBooks_OnEqualCount()
     {
         var t = new DateTime(2026, 6, 1, 12, 0, 0, DateTimeKind.Utc);
         var hotNoBooks = Row(t, books: false, price: 1);
         var legacyBooks = Row(t.AddSeconds(5), books: true, price: 2);
-        var merged = HistoryArchiveService.MergeForArchive(new[] { hotNoBooks }, new[] { legacyBooks });
+        var merged = HistoryArchiveService.MergePerWindow(new[] { hotNoBooks }, new[] { legacyBooks });
         Assert.That(merged, Has.Count.EqualTo(1));
         Assert.That(merged[0].BuyPrice, Is.EqualTo(2));
         Assert.That(merged[0].SerialisedBuyOrders, Is.Not.Null);
@@ -366,16 +366,33 @@ public class HistoryArchiveServiceTests
         Assert.That(blobs[Bucket].SerialisedBuyOrders, Is.Not.Null);
     }
 
-    /// <summary>After the legacy table is dropped only the blob has its rows, a rewrite for a hot row must not lose them.</summary>
+    /// <summary>A rewrite for one hot row must neither lose what only the blob has nor any other hot row before the hot partitions are deleted.</summary>
     [Test]
-    public async Task ProcessBucket_RewriteKeepsRowsOnlyTheBlobHas()
+    public async Task ProcessBucket_ArchivesEveryHotRow_AndKeepsTheBlobRows_BeforeDeleting()
     {
-        var fromLegacy = Rows(Bucket);
-        blobs[Bucket] = ArchivedMinuteBlock.FromRows(Product, Bucket, fromLegacy);
-        service.Hot[Bucket] = new() { Row(fromLegacy[0].TimeStamp.AddSeconds(5), count: 1), Row(fromLegacy[^1].TimeStamp.AddHours(1)) };
-        var outcome = await service.Process(Bucket, TooEarlyNow(Bucket), Options(legacyDropped: true), db.Object);
-        Assert.That(outcome, Is.EqualTo(BucketOutcome.Archived));
-        Assert.That(blobs[Bucket].ToRows().Select(r => r.TimeStamp), Is.EqualTo(fromLegacy.Select(r => r.TimeStamp).Append(service.Hot[Bucket][1].TimeStamp)));
+        var onlyInBlob = Rows(Bucket);
+        blobs[Bucket] = ArchivedMinuteBlock.FromRows(Product, Bucket, onlyInBlob);
+        var better = Row(onlyInBlob[^1].TimeStamp.AddHours(1), count: 9, price: 1);
+        var fiveSecondsLater = Row(better.TimeStamp.AddSeconds(5), count: 3, price: 2);
+        var nearABlobRow = Row(onlyInBlob[0].TimeStamp.AddSeconds(5), count: 1, price: 3);
+        service.Hot[Bucket] = new() { better, fiveSecondsLater, nearABlobRow };
+        var outcome = await service.Process(Bucket, EligibleNow(Bucket), Options(legacyDropped: true), db.Object);
+        Assert.That(outcome, Is.EqualTo(BucketOutcome.Deleted));
+        var expected = onlyInBlob.Concat(new[] { better, fiveSecondsLater, nearABlobRow }).OrderBy(r => r.TimeStamp);
+        Assert.That(blobs[Bucket].ToRows().Select(r => (r.TimeStamp, r.BuyPrice)), Is.EqualTo(expected.Select(r => (r.TimeStamp, r.BuyPrice))));
+    }
+
+    [Test]
+    public async Task ProcessBucket_KeepsHotRows_WhenTheBlobHasOtherValuesForTheirTime()
+    {
+        var hot = Rows(Bucket);
+        var archived = Rows(Bucket);
+        archived[1].BuyVolume = 5;
+        blobs[Bucket] = ArchivedMinuteBlock.FromRows(Product, Bucket, archived);
+        service.Hot[Bucket] = hot;
+        Assert.That(await service.Process(Bucket, EligibleNow(Bucket), Options(), db.Object), Is.EqualTo(BucketOutcome.Conflict));
+        Assert.That(events, Does.Not.Contain("delete"));
+        Assert.That(blobs[Bucket].BuyVolume[1], Is.EqualTo(5));
     }
 
     [Test]
@@ -507,8 +524,8 @@ public class HistoryArchiveServiceTests
             var blobs = new ConcurrentDictionary<string, ArchivedMinuteBlock>();
             var m = new Mock<IBlobHistoryStore>();
             m.SetupGet(x => x.IsEnabled).Returns(true);
-            m.Setup(x => x.WriteBlobAsync(It.IsAny<ArchivedMinuteBlock>(), It.IsAny<CancellationToken>()))
-                .Returns<ArchivedMinuteBlock, CancellationToken>((b, _) => { blobs[b.ProductId + ":" + b.BucketId] = RoundTrip(b); return Task.CompletedTask; });
+            m.Setup(x => x.TryWriteBlobAsync(It.IsAny<ArchivedMinuteBlock>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+                .Returns<ArchivedMinuteBlock, string, CancellationToken>((b, _, _) => { blobs[b.ProductId + ":" + b.BucketId] = RoundTrip(b); return Task.FromResult(true); });
             m.Setup(x => x.ReadBlobUncachedAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
                 .Returns<string, int, CancellationToken>((p, b, _) => Task.FromResult(blobs.TryGetValue(p + ":" + b, out var blob) ? RoundTrip(blob) : null));
             return m.Object;
@@ -673,12 +690,11 @@ public class HistoryArchiveServiceTests
         await off.RunSweepAsync();
         Assert.That(off.Messages.Any(m => m.StartsWith("Legacy audit")), Is.False);
 
-        // the mocked database answers nothing, so the audit pauses after its first failing ranges
+        // the mocked database answers nothing, so there is no table to audit
         var on = new SweepService(Names(1), new() { ["HISTORY_ARCHIVE:LEGACY_AUDIT_ENABLED"] = "true" });
         await on.StartAsync(CancellationToken.None);
-        Assert.That(() => on.Messages.Any(m => m.StartsWith("Legacy audit paused")), Is.True.After(10_000, 20));
+        Assert.That(() => on.Messages.Any(m => m.StartsWith("Legacy audit skipped")), Is.True.After(10_000, 20));
         await on.StopAsync(CancellationToken.None);
-        Assert.That(on.Markers.ContainsKey(LegacyTableAudit.StateKey), Is.True);
         Assert.That(on.Markers.ContainsKey(LegacyTableAudit.CompleteKey), Is.False);
     }
 }

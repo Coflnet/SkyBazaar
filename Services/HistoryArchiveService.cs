@@ -39,7 +39,9 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
         /// <summary>Write or read-back did not verify; nothing was marked or deleted.</summary>
         VerifyFailed,
         /// <summary>Deleting the hot partitions failed; marker stays archived and is retried.</summary>
-        Failed
+        Failed,
+        /// <summary>The blob has other values for the time of a hot row; the hot partitions are kept.</summary>
+        Conflict
     }
 
     /// <summary>
@@ -47,9 +49,9 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
     /// (statistics plus the order-book snapshot) into cold-tier S3 blobs and, once enabled,
     /// trims the archived rows from the hot Scylla table.
     /// Per product-bucket (newest first) it merges the hot table <c>QuickStatusMin15Day</c> (both 15-day
-    /// partitions of the bucket) with the legacy table <c>QuickStatusMin</c>, writes a v2 blob unless the
-    /// stored blob already covers every row, re-reads the blob bypassing the cache and only after
-    /// the read-back matches records the Redis marker <c>bazaar_archive:v2:{product}:{bucket}</c>
+    /// partitions of the bucket) and the legacy table <c>QuickStatusMin</c> into the stored blob
+    /// (<see cref="ArchiveBlobMerger"/>: union by exact timestamp, conditional write, uncached read-back) and only after
+    /// the read-back holds every row records the Redis marker <c>bazaar_archive:v2:{product}:{bucket}</c>
     /// (<c>archived|deleted|empty</c>). Hot partitions are deleted only when <c>HISTORY_ARCHIVE:DELETE_ARCHIVED</c>
     /// is true and the bucket ended before the hot window plus margin (never below the seconds-table
     /// retention bound, because the backfill could otherwise rewrite the rows). A sweep that finishes
@@ -70,10 +72,9 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
         private static readonly Prometheus.Counter blocksArchived = Prometheus.Metrics.CreateCounter("sky_bazaar_archive_blocks", "Cold-tier 30-day blocks archived");
         private static readonly Prometheus.Counter blocksEmpty = Prometheus.Metrics.CreateCounter("sky_bazaar_archive_blocks_empty", "Cold-tier 30-day blocks marked empty (no data)");
         private static readonly Prometheus.Counter blocksFailed = Prometheus.Metrics.CreateCounter("sky_bazaar_archive_blocks_failed", "Cold-tier 30-day archive attempts that failed");
-        private static readonly Prometheus.Counter rowsArchived = Prometheus.Metrics.CreateCounter("sky_bazaar_archive_rows", "Rows (after merging both tables) archived");
-        private static readonly Prometheus.Counter blocksRewritten = Prometheus.Metrics.CreateCounter("sky_bazaar_archive_blocks_rewritten", "Blobs written because the stored blob was missing or did not cover the rows");
+        private static readonly Prometheus.Counter rowsArchived = Prometheus.Metrics.CreateCounter("sky_bazaar_archive_rows", "Rows with distinct timestamps in both tables that were archived");
         private static readonly Prometheus.Counter blocksVerified = Prometheus.Metrics.CreateCounter("sky_bazaar_archive_blocks_verified", "Blobs verified by an uncached read-back");
-        private static readonly Prometheus.Counter verifyFailures = Prometheus.Metrics.CreateCounter("sky_bazaar_archive_verify_failures", "Blob read-back verifications that failed");
+        private static readonly Prometheus.Counter hotConflicts = Prometheus.Metrics.CreateCounter("sky_bazaar_archive_hot_conflicts", "Buckets whose hot partitions were kept because the blob has other values for the same time");
         private static readonly Prometheus.Counter hotRowsRead = Prometheus.Metrics.CreateCounter("sky_bazaar_archive_hot_rows", "Rows read from QuickStatusMin15Day while archiving");
         private static readonly Prometheus.Counter legacyRowsRead = Prometheus.Metrics.CreateCounter("sky_bazaar_archive_legacy_rows", "Rows read from QuickStatusMin while archiving");
         private static readonly Prometheus.Counter partitionsDeleted = Prometheus.Metrics.CreateCounter("sky_bazaar_archive_partitions_deleted", "Hot 15-day partitions deleted after archiving");
@@ -289,15 +290,16 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
         }
 
         /// <summary>
-        /// Merge hot and legacy rows keyed on the 5-minute window. Prefers the higher <c>Count</c>, then the row
+        /// One row per 5-minute window for consumers that need evenly spaced data; the archive itself keeps every row. Prefers the higher <c>Count</c>, then the row
         /// carrying order books, then the hot row. Result is sorted ascending by timestamp.
         /// </summary>
-        internal static List<AggregatedQuickStatus> MergeForArchive(IEnumerable<AggregatedQuickStatus> hot, IEnumerable<AggregatedQuickStatus> legacy)
+        internal static List<AggregatedQuickStatus> MergePerWindow(IEnumerable<AggregatedQuickStatus> hot, IEnumerable<AggregatedQuickStatus> legacy)
         {
+            const long window = 5 * TimeSpan.TicksPerMinute;
             var chosen = new Dictionary<long, AggregatedQuickStatus>();
             foreach (var row in (hot ?? Enumerable.Empty<AggregatedQuickStatus>()).Concat(legacy ?? Enumerable.Empty<AggregatedQuickStatus>()))
             {
-                var key = WindowKey(row.TimeStamp);
+                var key = row.TimeStamp.Ticks / window;
                 if (!chosen.TryGetValue(key, out var current) || IsBetter(row, current))
                     chosen[key] = row;
             }
@@ -306,17 +308,14 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
             return result;
         }
 
-        /// <summary>The 5-minute window a row belongs to; the archive keeps one row per window.</summary>
-        internal static long WindowKey(DateTime timestamp) => timestamp.Ticks / (5 * TimeSpan.TicksPerMinute);
-
-        internal static bool IsBetter(AggregatedQuickStatus candidate, AggregatedQuickStatus current)
+        private static bool IsBetter(AggregatedQuickStatus candidate, AggregatedQuickStatus current)
         {
             if (candidate.Count != current.Count)
                 return candidate.Count > current.Count;
             return HasBooks(candidate) && !HasBooks(current);
         }
 
-        internal static bool HasBooks(AggregatedQuickStatus r) => r.SerialisedBuyOrders != null || r.SerialisedSellOrders != null;
+        private static bool HasBooks(AggregatedQuickStatus r) => r.SerialisedBuyOrders != null || r.SerialisedSellOrders != null;
 
         internal static string MarkerKey(string productId, int bucketId) => MarkerPrefix + productId + ":" + bucketId;
 
@@ -384,32 +383,28 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
                 : await LoadLegacyRowsAsync(productId, bucketStart, bucketEnd).ConfigureAwait(false);
             hotRowsRead.Inc(hot.Count);
             legacyRowsRead.Inc(legacy.Count);
-            var merged = MergeForArchive(hot, legacy);
+            // of two different rows with the same time only the first is archived: the one with more samples, then the hot one
+            var rows = hot.Concat(legacy).OrderByDescending(r => r.Count).ThenByDescending(HasBooks).ToList();
 
-            if (merged.Count == 0)
+            if (rows.Count == 0)
             {
                 await db.StringSetAsync(markerKey, (eligible ? "deleted:0:" : "empty:") + Iso()).ConfigureAwait(false);
                 blocksEmpty.Inc();
                 return BucketOutcome.Empty;
             }
-            rowsArchived.Inc(merged.Count);
+            var distinctRows = rows.DistinctBy(r => r.TimeStamp).Count();
+            rowsArchived.Inc(distinctRows);
 
-            var outcome = BucketOutcome.AlreadyArchived;
-            var existing = await blobStore.ReadBlobUncachedAsync(productId, bucketId, cancellationToken).ConfigureAwait(false);
-            if (existing == null || !existing.CoversRows(merged))
+            var merge = await ArchiveBlobMerger.MergeAsync(blobStore, productId, bucketId, rows, cancellationToken).ConfigureAwait(false);
+            if (merge == null)
             {
-                // keep what only the blob still has: the tables may have lost rows since it was written
-                var complete = existing == null ? merged : MergeForArchive(merged, existing.ToRows());
-                if (await WriteVerifiedAsync(blobStore, productId, bucketId, complete, cancellationToken).ConfigureAwait(false) == null)
-                {
-                    logger.LogWarning("Archive: read-back verification failed for {Product} bucket {Bucket}; leaving marker and hot data untouched.", productId, bucketId);
-                    return BucketOutcome.VerifyFailed;
-                }
-                outcome = BucketOutcome.Archived;
+                logger.LogWarning("Archive: read-back verification failed for {Product} bucket {Bucket}; leaving marker and hot data untouched.", productId, bucketId);
+                return BucketOutcome.VerifyFailed;
             }
+            var outcome = merge.Added > 0 ? BucketOutcome.Archived : BucketOutcome.AlreadyArchived;
             blocksVerified.Inc();
 
-            await db.StringSetAsync(markerKey, $"archived:{merged.Count}:{Iso()}").ConfigureAwait(false);
+            await db.StringSetAsync(markerKey, $"archived:{distinctRows}:{Iso()}").ConfigureAwait(false);
             blocksArchived.Inc();
 
             if (!options.DeleteEnabled || !eligible)
@@ -419,6 +414,12 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
             {
                 await db.StringSetAsync(markerKey, $"deleted:0:{Iso()}").ConfigureAwait(false);
                 return BucketOutcome.Deleted;
+            }
+            if (hot.Exists(merge.Conflicts.Contains))
+            {
+                hotConflicts.Inc();
+                logger.LogWarning("Archive: {Product} bucket {Bucket} has hot rows that differ from the archived row of the same time; keeping the hot partitions.", productId, bucketId);
+                return BucketOutcome.Conflict;
             }
             if (!TryReserveDelete(options.MaxDeletesPerSweep))
                 return outcome;
@@ -440,19 +441,6 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
                 logger.LogWarning(ex, "Archive: deleting hot partitions of {Product} bucket {Bucket} failed; will retry next sweep.", productId, bucketId);
                 return BucketOutcome.Failed;
             }
-        }
-
-        /// <summary>Writes the rows as blob and reads it back uncached. Returns the stored block, or null if it does not match.</summary>
-        internal static async Task<ArchivedMinuteBlock> WriteVerifiedAsync(IBlobHistoryStore store, string productId, int bucketId, IReadOnlyList<AggregatedQuickStatus> rows, CancellationToken cancellationToken)
-        {
-            var block = ArchivedMinuteBlock.FromRows(productId, bucketId, rows);
-            await store.WriteBlobAsync(block, cancellationToken).ConfigureAwait(false);
-            blocksRewritten.Inc();
-            var readBack = await store.ReadBlobUncachedAsync(productId, bucketId, cancellationToken).ConfigureAwait(false);
-            if (readBack != null && block.SameRows(readBack))
-                return readBack;
-            verifyFailures.Inc();
-            return null;
         }
 
         /// <summary>Archives all buckets of a product, newest first. Returns the number of failures, verify failures and breaker trips.</summary>
@@ -539,10 +527,17 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
                 logger.LogWarning("HISTORY_ARCHIVE:DROP_LEGACY_TABLE=true but no complete archive sweep is recorded ({Key}); not dropping the legacy table.", SweepCompleteKey);
                 return;
             }
-            var proof = await LegacyTableAudit.ReadProofAsync(db).ConfigureAwait(false);
+            var target = new LegacyAuditTarget(await bazaar.GetLegacyTableIdAsync().ConfigureAwait(false), blobStore.Location, ConsistencyLevel.All);
+            var proof = await LegacyTableAudit.ReadProofAsync(db, target).ConfigureAwait(false);
             if (proof == null)
             {
-                logger.LogWarning("HISTORY_ARCHIVE:DROP_LEGACY_TABLE=true but no clean legacy audit at consistency ALL is recorded ({Key}); not dropping the legacy table, reads keep using it.", LegacyTableAudit.CompleteKey);
+                logger.LogWarning("HISTORY_ARCHIVE:DROP_LEGACY_TABLE=true but there is no clean audit of exactly this table and archive at consistency ALL ({Key}); not dropping the legacy table, reads keep using it.", LegacyTableAudit.CompleteKey);
+                return;
+            }
+            if (DateTime.UtcNow - proof.Completed < 2 * S3BlobHistoryStore.MaxCacheAge)
+            {
+                // until then another pod may answer from a blob it cached before the audit completed it
+                logger.LogWarning("HISTORY_ARCHIVE:DROP_LEGACY_TABLE=true but the audit completed only at {Completed:O}, other instances may still cache older blobs; not dropping the legacy table, restart {Wait} after the audit.", proof.Completed, 2 * S3BlobHistoryStore.MaxCacheAge);
                 return;
             }
             logger.LogWarning("HISTORY_ARCHIVE:DROP_LEGACY_TABLE=true and the audit of {Completed:O} found all {Rows} rows of {Partitions} partitions archived; dropping legacy table QuickStatusMin now.", proof.Completed, proof.Rows, proof.Partitions);
