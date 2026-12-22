@@ -38,7 +38,7 @@ internal sealed record LegacyAuditTarget(Guid? TableId, string ArchiveLocation, 
 internal sealed class LegacyAuditState
 {
     /// <summary>Bump when the audit checks something else than before; older progress and markers are ignored then.</summary>
-    internal const int CurrentVersion = 2;
+    internal const int CurrentVersion = 3;
     private static readonly JsonSerializerSettings strict = new() { MissingMemberHandling = MissingMemberHandling.Error };
 
     public int Version { get; set; }
@@ -62,7 +62,7 @@ internal sealed class LegacyAuditState
     /// <summary>Rows the audit had to add to the archive and the blobs it changed for them.</summary>
     public long AddedRows { get; set; }
     public long RepairedBuckets { get; set; }
-    /// <summary>Blobs whose verified version is recorded under <see cref="LegacyTableAudit.BlobsKey"/>; set on completion.</summary>
+    /// <summary>Distinct blobs of the clean ranges; as many versions have to be recorded under <see cref="LegacyTableAudit.BlobsKey"/>.</summary>
     public long Blobs { get; set; }
     /// <summary>Rows that could not be archived and failed reads or writes of the current pass.</summary>
     public long Unresolved { get; set; }
@@ -237,8 +237,14 @@ internal class LegacyTableAudit
     {
         if (state.FailedRanges.Count == 0)
         {
+            var recorded = await db.HashLengthAsync(BlobsKey).ConfigureAwait(false);
+            if (recorded != state.Blobs)
+            {
+                logger.LogError("Legacy audit: {Recorded} blob versions are recorded in {Key} but {Blobs} blobs were audited; marker withheld, starting over", recorded, BlobsKey, state.Blobs);
+                await db.KeyDeleteAsync(StateKey).ConfigureAwait(false);
+                return;
+            }
             state.Completed = DateTime.UtcNow;
-            state.Blobs = await db.HashLengthAsync(BlobsKey).ConfigureAwait(false);
             await db.StringSetAsync(CompleteKey, state.Serialise()).ConfigureAwait(false);
             await db.KeyDeleteAsync(StateKey).ConfigureAwait(false);
             LogSummary("complete", state);
@@ -271,11 +277,12 @@ internal class LegacyTableAudit
         var openBefore = state.Unresolved + state.Errors;
         var partitions = 0;
         var rows = 0L;
+        var blobs = new HashSet<string>();
         try
         {
             foreach (var (product, quarter) in await ListPartitionsAsync(new LegacyTokenRange(index, RangeCount), consistency, ct).ConfigureAwait(false))
             {
-                rows += await AuditPartitionAsync(product, quarter, state, ct).ConfigureAwait(false);
+                rows += await AuditPartitionAsync(product, quarter, state, blobs, ct).ConfigureAwait(false);
                 partitions++;
             }
         }
@@ -293,6 +300,7 @@ internal class LegacyTableAudit
         state.CleanRanges.Add(index);
         state.Partitions += partitions;
         state.Rows += rows;
+        state.Blobs += blobs.Count;
     }
 
     private static void CountError(LegacyAuditState state)
@@ -305,7 +313,7 @@ internal class LegacyTableAudit
     /// Checks one partition and returns its row count. An error is counted and does not keep the rest of the range from being checked.
     /// Rows arrive in time order, so only one 30-day bucket of them is in memory.
     /// </summary>
-    private async Task<long> AuditPartitionAsync(string product, short quarter, LegacyAuditState state, CancellationToken ct)
+    private async Task<long> AuditPartitionAsync(string product, short quarter, LegacyAuditState state, HashSet<string> blobs, CancellationToken ct)
     {
         var total = 0L;
         try
@@ -315,7 +323,7 @@ internal class LegacyTableAudit
             {
                 if (bucketRows.Count > 0 && BucketOf(row) != BucketOf(bucketRows[0]))
                 {
-                    await AuditBucketAsync(product, bucketRows, state, ct).ConfigureAwait(false);
+                    await AuditBucketAsync(product, bucketRows, state, blobs, ct).ConfigureAwait(false);
                     bucketRows = new();
                 }
                 bucketRows.Add(row);
@@ -323,7 +331,7 @@ internal class LegacyTableAudit
             }
             if (total == 0)
                 throw new InvalidOperationException("The partition was listed but returned no rows");
-            await AuditBucketAsync(product, bucketRows, state, ct).ConfigureAwait(false);
+            await AuditBucketAsync(product, bucketRows, state, blobs, ct).ConfigureAwait(false);
             auditedPartitions.Inc();
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
@@ -339,7 +347,7 @@ internal class LegacyTableAudit
     private static int BucketOf(AggregatedQuickStatus row) => ArchivedMinuteBlock.GetBucketId(row.TimeStamp);
 
     /// <summary>Requires every row in the blob of its bucket and adds the missing ones.</summary>
-    private async Task AuditBucketAsync(string product, List<AggregatedQuickStatus> rows, LegacyAuditState state, CancellationToken ct)
+    private async Task AuditBucketAsync(string product, List<AggregatedQuickStatus> rows, LegacyAuditState state, HashSet<string> blobs, CancellationToken ct)
     {
         var bucket = BucketOf(rows[0]);
         if (ArchivedMinuteBlock.BucketEnd(bucket) > DateTime.UtcNow)
@@ -363,6 +371,7 @@ internal class LegacyTableAudit
         {
             // a 90-day partition holds whole 30-day buckets, so this version was compared with every legacy row of the bucket
             await redis.GetDatabase().HashSetAsync(BlobsKey, $"{product}:{bucket}", merge.ETag).ConfigureAwait(false);
+            blobs.Add($"{product}:{bucket}");
             return;
         }
         CountUnresolved(state, merge.Conflicts.Count);

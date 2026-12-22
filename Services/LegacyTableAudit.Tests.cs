@@ -699,6 +699,40 @@ public class LegacyTableAuditTests
     }
 
     [Test]
+    public async Task BlobVersionsLostBetweenCheckpointAndResume_WithholdTheMarker_AndStartOver()
+    {
+        AddLegacy(Listed, Rows(Bucket).ToArray());
+        AddLegacy(Delisted, Rows(Bucket).ToArray());
+        using var shutdown = new CancellationTokenSource();
+        var first = NewAudit();
+        first.OnList = i => { if (i == 500) { shutdown.Cancel(); shutdown.Token.ThrowIfCancellationRequested(); } };
+        Assert.CatchAsync<OperationCanceledException>(() => first.Run(shutdown.Token));
+        Assert.That(State.Blobs, Is.EqualTo(1));
+
+        auditedBlobs.Clear();
+        await NewAudit().Run();
+        Assert.That(auditedBlobs, Has.Count.EqualTo(1), "only the blob of the second half");
+        Assert.That((Marker, State), Is.EqualTo(((LegacyAuditState)null, (LegacyAuditState)null)));
+
+        var again = NewAudit();
+        await again.Run();
+        Assert.That(again.Listed, Has.Count.EqualTo(LegacyTableAudit.RangeCount));
+        Assert.That((Marker.IsComplete, Marker.Blobs), Is.EqualTo((true, 2L)));
+    }
+
+    [Test]
+    public async Task RescannedRange_CountsItsBlobsOnce()
+    {
+        AddLegacy(Listed, Rows(Bucket).Concat(Rows(Bucket + 1)).ToArray());
+        var failing = NewAudit();
+        failing.OnRow = r => { if (r.TimeStamp == Time(Bucket + 1, 2)) throw new TimeoutException(); };
+        await failing.Run();
+        Assert.That((auditedBlobs.Count, State.Blobs), Is.EqualTo((1, 0L)), "the first blob was recorded, its range is still open");
+        await NewAudit().Run();
+        Assert.That((Marker.IsComplete, Marker.Blobs, auditedBlobs.Count), Is.EqualTo((true, 2L, 2)));
+    }
+
+    [Test]
     public async Task NewAudit_ForgetsTheBlobsOfTheLastOne()
     {
         AddLegacy(Listed, Rows(Bucket).ToArray());
