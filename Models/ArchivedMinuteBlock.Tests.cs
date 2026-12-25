@@ -109,6 +109,21 @@ public class ArchivedMinuteBlockTests
     }
 
     [Test]
+    public void SameRows_DetectsMissingOrderBookOnReadBack()
+    {
+        var rows = new[] { Row(0), Row(1) };
+        var written = ArchivedMinuteBlock.FromRows("P", 77, rows);
+        var readBack = MessagePackSerializer.Deserialize<ArchivedMinuteBlock>(MessagePackSerializer.Serialize(written));
+        Assert.That(written.SameRows(readBack), Is.True);
+        readBack.SerialisedBuyOrders[1] = null;
+        Assert.That(written.SameRows(readBack), Is.False);
+        readBack = MessagePackSerializer.Deserialize<ArchivedMinuteBlock>(MessagePackSerializer.Serialize(written));
+        readBack.BuyPrice[0]++;
+        Assert.That(written.SameRows(readBack), Is.False);
+        Assert.That(written.SameRows(null), Is.False);
+    }
+
+    [Test]
     public void EstimatedBytes_IncludesOrderBookPayload()
     {
         var withBooks = ArchivedMinuteBlock.FromRows("P", 77, Enumerable.Range(0, 100).Select(i => Row(i)).ToList());

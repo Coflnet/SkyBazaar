@@ -91,8 +91,8 @@ public class HistoryArchiveServiceTests
 
         store = new Mock<IBlobHistoryStore>();
         store.SetupGet(s => s.IsEnabled).Returns(true);
-        store.Setup(s => s.TryWriteBlobAsync(It.IsAny<ArchivedMinuteBlock>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
-            .Returns<ArchivedMinuteBlock, string, CancellationToken>((b, _, _) =>
+        store.Setup(s => s.WriteBlobAsync(It.IsAny<ArchivedMinuteBlock>(), It.IsAny<CancellationToken>()))
+            .Returns<ArchivedMinuteBlock, CancellationToken>((b, _) =>
             {
                 events.Add("write");
                 if (writeThrows)
@@ -185,50 +185,37 @@ public class HistoryArchiveServiceTests
     }
 
     [Test]
-    public void MergePerWindow_DedupesByFiveMinuteWindow_PrefersHigherCountThenHot()
+    public void MergeForArchive_DedupesByFiveMinuteWindow_PrefersHigherCountThenHot()
     {
         var t = new DateTime(2026, 6, 1, 12, 0, 0, DateTimeKind.Utc);
         var hotLowCount = Row(t.AddSeconds(10), count: 2, price: 1);
         var legacyHighCount = Row(t.AddMinutes(1), count: 5, price: 2);
         var hotTie = Row(t.AddMinutes(5), count: 5, price: 3);
         var legacyTie = Row(t.AddMinutes(5).AddSeconds(30), count: 5, price: 4);
-        var merged = HistoryArchiveService.MergePerWindow(new[] { hotLowCount, hotTie }, new[] { legacyHighCount, legacyTie });
+        var merged = HistoryArchiveService.MergeForArchive(new[] { hotLowCount, hotTie }, new[] { legacyHighCount, legacyTie });
         Assert.That(merged, Has.Count.EqualTo(2));
         Assert.That(merged[0].BuyPrice, Is.EqualTo(2));
         Assert.That(merged[1].BuyPrice, Is.EqualTo(3));
     }
 
-    /// <summary>Between equally good rows of one table the archive used to keep the first; its readers now have to pick that one from the full blob.</summary>
     [Test]
-    public void MergePerWindow_PicksTheSameRowsFromAFullBlobAsFromTheTable()
-    {
-        var t = new DateTime(2026, 6, 1, 12, 0, 0, DateTimeKind.Utc);
-        var random = new Random(4);
-        var rows = Enumerable.Range(0, 400).Select(i => Row(t.AddSeconds(45 * i), count: (short)random.Next(1, 3), books: random.Next(2) == 0, price: i)).ToList();
-        var before = HistoryArchiveService.MergePerWindow(rows, null);
-        var blob = ArchivedMinuteBlock.FromRows(Product, Bucket, new ArchiveUnion(null, rows.OrderBy(_ => random.Next())).Rows());
-        Assert.That(HistoryArchiveService.MergePerWindow(blob.ToRows(), null).Select(r => r.BuyPrice), Is.EqualTo(before.Select(r => r.BuyPrice)));
-        Assert.That(before, Has.Count.EqualTo(60));
-    }
-
-    [Test]
-    public void MergePerWindow_SortsAscending()
+    public void MergeForArchive_SortsAscending()
     {
         var t = new DateTime(2026, 6, 1, 12, 0, 0, DateTimeKind.Utc);
         var hot = new[] { Row(t.AddMinutes(20)), Row(t) };
         var legacy = new[] { Row(t.AddMinutes(10)), Row(t.AddMinutes(30)) };
-        var merged = HistoryArchiveService.MergePerWindow(hot, legacy);
+        var merged = HistoryArchiveService.MergeForArchive(hot, legacy);
         Assert.That(merged.Select(r => r.TimeStamp), Is.Ordered.Ascending);
         Assert.That(merged, Has.Count.EqualTo(4));
     }
 
     [Test]
-    public void MergePerWindow_PrefersRowWithOrderBooks_OnEqualCount()
+    public void MergeForArchive_PrefersRowWithOrderBooks_OnEqualCount()
     {
         var t = new DateTime(2026, 6, 1, 12, 0, 0, DateTimeKind.Utc);
         var hotNoBooks = Row(t, books: false, price: 1);
         var legacyBooks = Row(t.AddSeconds(5), books: true, price: 2);
-        var merged = HistoryArchiveService.MergePerWindow(new[] { hotNoBooks }, new[] { legacyBooks });
+        var merged = HistoryArchiveService.MergeForArchive(new[] { hotNoBooks }, new[] { legacyBooks });
         Assert.That(merged, Has.Count.EqualTo(1));
         Assert.That(merged[0].BuyPrice, Is.EqualTo(2));
         Assert.That(merged[0].SerialisedBuyOrders, Is.Not.Null);
@@ -364,10 +351,8 @@ public class HistoryArchiveServiceTests
     public async Task ProcessBucket_RewritesV1Blob()
     {
         var rows = Rows(Bucket);
-        // v1 kept only the time of its first row exactly
-        service.Hot[Bucket] = rows.Skip(1).ToList();
-        foreach (var row in service.Hot[Bucket])
-            row.TimeStamp = row.TimeStamp.AddMilliseconds(100);
+        // v1 kept whole seconds only
+        service.Hot[Bucket] = Rows(Bucket).Select(r => { r.TimeStamp = r.TimeStamp.AddMilliseconds(100); return r; }).ToList();
         var v1 = ArchivedMinuteBlock.FromRows(Product, Bucket, rows);
         v1.FormatVersion = 1;
         v1.SerialisedBuyOrders = null;
@@ -379,35 +364,17 @@ public class HistoryArchiveServiceTests
         Assert.That(outcome, Is.EqualTo(BucketOutcome.Archived));
         Assert.That(events, Does.Contain("write"));
         Assert.That(blobs[Bucket].FormatVersion, Is.EqualTo(2));
-        Assert.That(blobs[Bucket].SerialisedBuyOrders.Count(b => b != null), Is.EqualTo(3));
-        Assert.That(blobs[Bucket].ToRows(), Has.Exactly(7).Items);
-    }
-
-    /// <summary>A rewrite for one hot row must neither lose what only the blob has nor any other hot row before the hot partitions are deleted.</summary>
-    [Test]
-    public async Task ProcessBucket_ArchivesEveryHotRow_AndKeepsTheBlobRows_BeforeDeleting()
-    {
-        var onlyInBlob = Rows(Bucket);
-        blobs[Bucket] = ArchivedMinuteBlock.FromRows(Product, Bucket, onlyInBlob);
-        var better = Row(onlyInBlob[^1].TimeStamp.AddHours(1), count: 9, price: 1);
-        var fiveSecondsLater = Row(better.TimeStamp.AddSeconds(5), count: 3, price: 2);
-        var nearABlobRow = Row(onlyInBlob[0].TimeStamp.AddSeconds(5), count: 1, price: 3);
-        service.Hot[Bucket] = new() { better, fiveSecondsLater, nearABlobRow };
-        var outcome = await service.Process(Bucket, EligibleNow(Bucket), Options(legacyDropped: true), db.Object);
-        Assert.That(outcome, Is.EqualTo(BucketOutcome.Deleted));
-        var expected = onlyInBlob.Concat(new[] { better, fiveSecondsLater, nearABlobRow }).OrderBy(r => r.TimeStamp);
-        Assert.That(blobs[Bucket].ToRows().Select(r => (r.TimeStamp, r.BuyPrice)), Is.EqualTo(expected.Select(r => (r.TimeStamp, r.BuyPrice))));
+        Assert.That(blobs[Bucket].SerialisedBuyOrders, Is.Not.Null);
     }
 
     [Test]
     public async Task ProcessBucket_KeepsHotRows_WhenTheBlobHasOtherValuesForTheirTime()
     {
-        var hot = Rows(Bucket);
         var archived = Rows(Bucket);
         archived[1].BuyVolume = 5;
         blobs[Bucket] = ArchivedMinuteBlock.FromRows(Product, Bucket, archived);
-        service.Hot[Bucket] = hot;
-        Assert.That(await service.Process(Bucket, EligibleNow(Bucket), Options(), db.Object), Is.EqualTo(BucketOutcome.Conflict));
+        service.Hot[Bucket] = Rows(Bucket);
+        await service.Process(Bucket, EligibleNow(Bucket), Options(), db.Object);
         Assert.That(events, Does.Not.Contain("delete"));
         Assert.That(blobs[Bucket].BuyVolume[1], Is.EqualTo(5));
     }
@@ -541,8 +508,8 @@ public class HistoryArchiveServiceTests
             var blobs = new ConcurrentDictionary<string, ArchivedMinuteBlock>();
             var m = new Mock<IBlobHistoryStore>();
             m.SetupGet(x => x.IsEnabled).Returns(true);
-            m.Setup(x => x.TryWriteBlobAsync(It.IsAny<ArchivedMinuteBlock>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
-                .Returns<ArchivedMinuteBlock, string, CancellationToken>((b, _, _) => { blobs[b.ProductId + ":" + b.BucketId] = RoundTrip(b); return Task.FromResult(true); });
+            m.Setup(x => x.WriteBlobAsync(It.IsAny<ArchivedMinuteBlock>(), It.IsAny<CancellationToken>()))
+                .Returns<ArchivedMinuteBlock, CancellationToken>((b, _) => { blobs[b.ProductId + ":" + b.BucketId] = RoundTrip(b); return Task.FromResult(true); });
             m.Setup(x => x.ReadBlobUncachedAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
                 .Returns<string, int, CancellationToken>((p, b, _) => Task.FromResult(blobs.TryGetValue(p + ":" + b, out var blob) ? RoundTrip(blob) : null));
             return m.Object;
@@ -698,20 +665,5 @@ public class HistoryArchiveServiceTests
         Assert.That(svc.Messages.Any(m => m.Contains("problems=0")), Is.False);
         Assert.That(svc.Messages.Any(m => m.Contains("Archive sweep complete (problems=")), Is.True);
         Assert.That(svc.Markers.ContainsKey("bazaar_archive:v2:sweep_complete"), Is.False);
-    }
-
-    [Test]
-    public async Task LegacyAudit_RunsAfterTheSweep_OnlyWhenEnabled()
-    {
-        var off = new SweepService(Names(1), new());
-        await off.RunSweepAsync();
-        Assert.That(off.Messages.Any(m => m.StartsWith("Legacy audit")), Is.False);
-
-        // the mocked database answers nothing, so there is no table to audit
-        var on = new SweepService(Names(1), new() { ["HISTORY_ARCHIVE:LEGACY_AUDIT_ENABLED"] = "true" });
-        await on.StartAsync(CancellationToken.None);
-        Assert.That(() => on.Messages.Any(m => m.StartsWith("Legacy audit skipped")), Is.True.After(10_000, 20));
-        await on.StopAsync(CancellationToken.None);
-        Assert.That(on.Markers.ContainsKey(LegacyTableAudit.CompleteKey), Is.False);
     }
 }

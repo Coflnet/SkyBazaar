@@ -29,8 +29,6 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
         private const string ContentType = "application/x-msgpack+br";
 
         private readonly ILogger<S3BlobHistoryStore> logger;
-        /// <summary>No process answers from a cached blob older than this.</summary>
-        internal static readonly TimeSpan MaxCacheAge = TimeSpan.FromHours(1);
         private readonly MemoryCache cache;
         private readonly IAmazonS3 client;
         private readonly string bucket;
@@ -92,11 +90,11 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
                 return;
             }
 
-            Location = $"{endpoint ?? region}/{bucket}/{KeyPrefix}";
             var s3Config = BuildConfig(endpoint, region, pathStyle);
 
             this.client = new AmazonS3Client(new BasicAWSCredentials(accessKey, secretKey), s3Config);
             this.enabled = true;
+            Location = $"{endpoint ?? region}/{bucket}/{KeyPrefix}";
             logger.LogInformation("S3 cold-tier enabled: bucket={Bucket} endpoint={Endpoint} pathStyle={PathStyle}", bucket, endpoint ?? "(aws default)", pathStyle);
         }
 
@@ -189,7 +187,7 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
         }
 
         /// <inheritdoc/>
-        public async Task<bool> TryWriteBlobAsync(ArchivedMinuteBlock block, string expectedETag, CancellationToken cancellationToken = default)
+        public async Task<bool> WriteBlobAsync(ArchivedMinuteBlock block, CancellationToken cancellationToken = default)
         {
             if (!enabled)
                 throw new InvalidOperationException("S3 cold-tier is not enabled");
@@ -216,23 +214,21 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
                     InputStream = ms,
                     AutoCloseStream = false,
                     ContentType = ContentType,
-                    IfMatch = expectedETag,
-                    IfNoneMatch = expectedETag == null ? "*" : null,
+                    IfMatch = block.ETag,
+                    IfNoneMatch = block.ETag == null ? "*" : null,
                     // R2 and some other S3-compatible providers reject chunked SigV4 payload
                     // signing. We sign headers but not the body; integrity is still covered
                     // by HTTPS-in-transit and an optional Content-MD5 check (omitted to keep
                     // CPU low on already-Brotli-compressed payloads).
                     DisablePayloadSigning = true,
                 }, cancellationToken).ConfigureAwait(false);
-                block.ETag = response.ETag;
                 blobWrites.Inc();
                 blobWriteBytes.Observe(payload.Length);
+                block.ETag = response.ETag;
                 CacheBlock("blob:" + block.ProductId + ":" + block.BucketId, block, payload.Length);
                 return true;
             }
-            // 412: the version changed, 409: another conditional write is in progress, 404: the expected version was deleted
-            catch (AmazonS3Exception ex) when (ex.StatusCode is HttpStatusCode.PreconditionFailed or HttpStatusCode.Conflict
-                || (ex.StatusCode == HttpStatusCode.NotFound && expectedETag != null))
+            catch (AmazonS3Exception ex) when (ex.StatusCode is HttpStatusCode.PreconditionFailed or HttpStatusCode.Conflict)
             {
                 return false;
             }
@@ -284,7 +280,7 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
             {
                 Size = size,
                 SlidingExpiration = cacheTtl,
-                AbsoluteExpirationRelativeToNow = MaxCacheAge,
+                AbsoluteExpirationRelativeToNow = TimeSpan.FromHours(1),
                 Priority = CacheItemPriority.Normal,
             };
             cache.Set(key, block, options);

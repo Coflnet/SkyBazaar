@@ -57,8 +57,7 @@ namespace Coflnet.Sky.SkyBazaar.Models
         [Key(20)] public long[] ReferenceId { get; set; }
         /// <summary>Per-row timestamp deltas in milliseconds since <see cref="FirstTimestampTicks"/> (exceeds int over 30 days). Format v2+.</summary>
         [Key(21)] public long[] TimestampDeltasMs { get; set; }
-
-        /// <summary>Version of the stored object this block was read from; null for blocks that were not read from storage.</summary>
+        /// <summary>Version of the stored blob this block was read from or is meant to replace; null if there is none yet.</summary>
         [IgnoreMember] public string ETag { get; set; }
 
         /// <summary>Format version written by <see cref="FromRows"/>.</summary>
@@ -91,6 +90,12 @@ namespace Coflnet.Sky.SkyBazaar.Models
         public static (int First, int Second) FifteenDayBucketIds(int archiveBucketId)
         {
             return (archiveBucketId * 2, archiveBucketId * 2 + 1);
+        }
+
+        /// <summary>True if both blocks hold the same rows, compared byte by byte with all values and order books.</summary>
+        public bool SameRows(ArchivedMinuteBlock other)
+        {
+            return other != null && MessagePackSerializer.Serialize(this).AsSpan().SequenceEqual(MessagePackSerializer.Serialize(other));
         }
 
         /// <summary>Approximate decoded in-memory size, used to bill the in-process cache.</summary>

@@ -13,9 +13,6 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
         /// <summary>True if cold-tier writes/reads should be attempted (i.e. config is complete).</summary>
         bool IsEnabled { get; }
 
-        /// <summary>Names the storage blobs are kept in (endpoint, bucket and key prefix), so proofs about one archive are not used for another.</summary>
-        string Location { get; }
-
         /// <summary>
         /// Read the archive block for (productId, bucketId). Returns null if the blob does not exist.
         /// Other errors propagate as exceptions.
@@ -24,17 +21,20 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
 
         /// <summary>
         /// Like <see cref="ReadBlobAsync"/> but always GETs from storage, bypassing the in-process cache
-        /// (refreshes the cache afterwards). Used to verify what was actually persisted; sets <see cref="ArchivedMinuteBlock.ETag"/>.
+        /// (refreshes the cache afterwards). Used to verify what was actually persisted.
         /// </summary>
         Task<ArchivedMinuteBlock> ReadBlobUncachedAsync(string productId, int bucketId, CancellationToken cancellationToken = default);
 
         /// <summary>
-        /// Writes the block only if storage still holds the version <paramref name="expectedETag"/> (null = no blob yet).
-        /// False if another writer changed it in between; nothing is written then.
+        /// Write the archive block for (productId, bucketId) if the stored blob still has the version <see cref="ArchivedMinuteBlock.ETag"/>
+        /// (null: does not exist yet). Returns false without writing if another writer was faster.
         /// </summary>
-        Task<bool> TryWriteBlobAsync(ArchivedMinuteBlock block, string expectedETag, CancellationToken cancellationToken = default);
+        Task<bool> WriteBlobAsync(ArchivedMinuteBlock block, CancellationToken cancellationToken = default);
 
-        /// <summary>Version of the stored blob without reading its content, comparable with <see cref="ArchivedMinuteBlock.ETag"/>; null if there is none.</summary>
+        /// <summary>Where the blobs are stored; another value means another archive.</summary>
+        string Location { get; }
+
+        /// <summary>Current version of the stored blob, null if it does not exist.</summary>
         Task<string> ReadETagAsync(string productId, int bucketId, CancellationToken cancellationToken = default);
     }
 }
