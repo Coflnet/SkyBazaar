@@ -108,43 +108,6 @@ public class ArchivedMinuteBlockTests
         Assert.That(rows[1].BuyPrice, Is.EqualTo(2));
     }
 
-    private static ArchivedMinuteBlock AsV1(ArchivedMinuteBlock b)
-    {
-        b.FormatVersion = 1;
-        b.SerialisedBuyOrders = null;
-        b.SerialisedSellOrders = null;
-        b.ReferenceId = null;
-        b.TimestampDeltasMs = null;
-        return b;
-    }
-
-    [Test]
-    public void CoversRows_FalseForV1Blob_WhenRowsHaveOrderBooks()
-    {
-        var rows = new[] { Row(0), Row(1) };
-        var v1 = AsV1(ArchivedMinuteBlock.FromRows("P", 77, rows));
-        Assert.That(v1.CoversRows(rows), Is.False);
-        Assert.That(ArchivedMinuteBlock.FromRows("P", 77, rows).CoversRows(rows), Is.True);
-    }
-
-    [Test]
-    public void CoversRows_TrueWhenRowsHaveNone()
-    {
-        var rows = new[] { Row(0, false, false), Row(1, false, false) };
-        // v1 blobs only have second precision, so use whole-second timestamps for the comparison
-        foreach (var r in rows)
-            r.TimeStamp = new DateTime(r.TimeStamp.Ticks / TimeSpan.TicksPerSecond * TimeSpan.TicksPerSecond, DateTimeKind.Utc);
-        var v1 = AsV1(ArchivedMinuteBlock.FromRows("P", 77, rows));
-        Assert.That(v1.CoversRows(rows), Is.True);
-    }
-
-    [Test]
-    public void CoversRows_FalseWhenTimestampMissing()
-    {
-        var block = ArchivedMinuteBlock.FromRows("P", 77, new[] { Row(0) });
-        Assert.That(block.CoversRows(new[] { Row(0), Row(1) }), Is.False);
-    }
-
     [Test]
     public void SameRows_DetectsMissingOrderBookOnReadBack()
     {
@@ -155,7 +118,7 @@ public class ArchivedMinuteBlockTests
         readBack.SerialisedBuyOrders[1] = null;
         Assert.That(written.SameRows(readBack), Is.False);
         readBack = MessagePackSerializer.Deserialize<ArchivedMinuteBlock>(MessagePackSerializer.Serialize(written));
-        readBack.ReferenceId[0]++;
+        readBack.BuyPrice[0]++;
         Assert.That(written.SameRows(readBack), Is.False);
         Assert.That(written.SameRows(null), Is.False);
     }

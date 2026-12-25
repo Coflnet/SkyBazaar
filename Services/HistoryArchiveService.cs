@@ -23,6 +23,9 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
         bool LegacyDropped,
         int MaxDeletesPerSweep);
 
+    /// <summary>Result of adding rows to a blob; <c>ETag</c> is the verified version that holds them.</summary>
+    internal sealed record BlobMerge(int Added, List<AggregatedQuickStatus> Conflicts, string ETag);
+
     /// <summary>Result of processing one (product, 30-day bucket) pair.</summary>
     internal enum BucketOutcome
     {
@@ -47,8 +50,8 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
     /// (statistics plus the order-book snapshot) into cold-tier S3 blobs and, once enabled,
     /// trims the archived rows from the hot Scylla table.
     /// Per product-bucket (newest first) it merges the hot table <c>QuickStatusMin15Day</c> (both 15-day
-    /// partitions of the bucket) with the legacy table <c>QuickStatusMin</c>, writes a v2 blob unless the
-    /// stored blob already covers every row, re-reads the blob bypassing the cache and only after
+    /// partitions of the bucket) with the legacy table <c>QuickStatusMin</c>, adds the rows the stored blob does
+    /// not hold yet (stored rows are never changed), re-reads the blob bypassing the cache and only after
     /// the read-back matches records the Redis marker <c>bazaar_archive:v2:{product}:{bucket}</c>
     /// (<c>archived|deleted|empty</c>). Hot partitions are deleted only when <c>HISTORY_ARCHIVE:DELETE_ARCHIVED</c>
     /// is true and the bucket ended before the hot window plus margin (never below the seconds-table
@@ -63,6 +66,7 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
         private readonly IConnectionMultiplexer redis;
         private readonly IConfiguration config;
         private readonly ILogger<HistoryArchiveService> logger;
+        private readonly LegacyTableAudit legacyAudit;
         private int deletesThisSweep;
 
         private static readonly Prometheus.Counter blocksArchived = Prometheus.Metrics.CreateCounter("sky_bazaar_archive_blocks", "Cold-tier 30-day blocks archived");
@@ -97,6 +101,7 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
             this.redis = redis;
             this.config = config;
             this.logger = logger;
+            legacyAudit = new LegacyTableAudit(bazaar, blobStore, redis, config, logger);
         }
 
         /// <inheritdoc/>
@@ -154,7 +159,11 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
                         sweepLastSuccess.Set(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
                     }
                     logger.LogInformation("Archive sweep complete (problems={Problems}); idling for {Idle}s", problems, idleBetweenSweepsSeconds);
-                    await Task.Delay(TimeSpan.FromSeconds(idleBetweenSweepsSeconds), stoppingToken).ConfigureAwait(false);
+                    var nextSweep = DateTime.UtcNow.AddSeconds(idleBetweenSweepsSeconds);
+                    await legacyAudit.RunAsync(nextSweep, stoppingToken).ConfigureAwait(false);
+                    var idle = nextSweep - DateTime.UtcNow;
+                    if (idle > TimeSpan.Zero)
+                        await Task.Delay(idle, stoppingToken).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
@@ -243,7 +252,7 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
                 ConfigInt("HISTORY_ARCHIVE:RETENTION_HOT_DAYS", 30),
                 ConfigInt("HISTORY_ARCHIVE:DELETE_MARGIN_DAYS", 31),
                 ConfigBool("HISTORY_ARCHIVE:DELETE_ARCHIVED"),
-                ConfigBool("HISTORY_ARCHIVE:DROP_LEGACY_TABLE"),
+                bazaar.LegacyMinuteTableDropped,
                 ConfigInt("HISTORY_ARCHIVE:MAX_DELETES_PER_SWEEP", 0));
         }
 
@@ -294,6 +303,43 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
                 return candidate.Count > current.Count;
             return HasBooks(candidate) && !HasBooks(current);
         }
+
+        /// <summary>
+        /// Adds the rows whose exact timestamp the stored blob does not hold yet; stored rows are never changed or removed. The write
+        /// only succeeds on the version that was read, otherwise everything is read and merged again. Null if the uncached read-back
+        /// is not what was written. <c>Conflicts</c> are rows whose timestamp is stored with other values.
+        /// </summary>
+        internal static async Task<BlobMerge> MergeIntoBlobAsync(IBlobHistoryStore store, string productId, int bucketId, IEnumerable<AggregatedQuickStatus> rows, CancellationToken cancellationToken)
+        {
+            const int maxAttempts = 5;
+            for (var attempt = 0; attempt < maxAttempts; attempt++)
+            {
+                var stored = await store.ReadBlobUncachedAsync(productId, bucketId, cancellationToken).ConfigureAwait(false);
+                var union = stored?.ToRows().ToDictionary(r => r.TimeStamp) ?? new();
+                var storedCount = union.Count;
+                var conflicts = new List<AggregatedQuickStatus>();
+                foreach (var row in rows)
+                    if (!union.TryAdd(row.TimeStamp, row) && !SameValues(union[row.TimeStamp], row))
+                        conflicts.Add(row);
+                if (union.Count == storedCount)
+                    return new(0, conflicts, stored?.ETag);
+
+                var block = ArchivedMinuteBlock.FromRows(productId, bucketId, union.Values.OrderBy(r => r.TimeStamp).ToList());
+                block.ETag = stored?.ETag;
+                if (!await store.WriteBlobAsync(block, cancellationToken).ConfigureAwait(false))
+                    continue;
+                blocksRewritten.Inc();
+                var readBack = await store.ReadBlobUncachedAsync(productId, bucketId, cancellationToken).ConfigureAwait(false);
+                if (block.SameRows(readBack))
+                    return new(union.Count - storedCount, conflicts, readBack.ETag);
+                verifyFailures.Inc();
+                return null;
+            }
+            throw new InvalidOperationException($"Blob of {productId} bucket {bucketId} was changed by another writer {maxAttempts} times in a row");
+        }
+
+        private static bool SameValues(AggregatedQuickStatus a, AggregatedQuickStatus b)
+            => ArchivedMinuteBlock.FromRows(null, 0, new[] { a }).SameRows(ArchivedMinuteBlock.FromRows(null, 0, new[] { b }));
 
         private static bool HasBooks(AggregatedQuickStatus r) => r.SerialisedBuyOrders != null || r.SerialisedSellOrders != null;
 
@@ -363,7 +409,9 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
                 : await LoadLegacyRowsAsync(productId, bucketStart, bucketEnd).ConfigureAwait(false);
             hotRowsRead.Inc(hot.Count);
             legacyRowsRead.Inc(legacy.Count);
-            var merged = MergeForArchive(hot, legacy);
+            // the best row of a time comes first, it is the one that gets archived
+            var rows = hot.Concat(legacy).OrderByDescending(r => r.Count).ThenByDescending(HasBooks).ToList();
+            var merged = rows.DistinctBy(r => r.TimeStamp).ToList();
 
             if (merged.Count == 0)
             {
@@ -373,22 +421,13 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
             }
             rowsArchived.Inc(merged.Count);
 
-            var outcome = BucketOutcome.AlreadyArchived;
-            var existing = await blobStore.ReadBlobUncachedAsync(productId, bucketId, cancellationToken).ConfigureAwait(false);
-            if (existing == null || !existing.CoversRows(merged))
+            var merge = await MergeIntoBlobAsync(blobStore, productId, bucketId, rows, cancellationToken).ConfigureAwait(false);
+            if (merge == null)
             {
-                var block = ArchivedMinuteBlock.FromRows(productId, bucketId, merged);
-                await blobStore.WriteBlobAsync(block, cancellationToken).ConfigureAwait(false);
-                blocksRewritten.Inc();
-                var readBack = await blobStore.ReadBlobUncachedAsync(productId, bucketId, cancellationToken).ConfigureAwait(false);
-                if (readBack == null || !block.SameRows(readBack))
-                {
-                    verifyFailures.Inc();
-                    logger.LogWarning("Archive: read-back verification failed for {Product} bucket {Bucket}; leaving marker and hot data untouched.", productId, bucketId);
-                    return BucketOutcome.VerifyFailed;
-                }
-                outcome = BucketOutcome.Archived;
+                logger.LogWarning("Archive: read-back verification failed for {Product} bucket {Bucket}; leaving marker and hot data untouched.", productId, bucketId);
+                return BucketOutcome.VerifyFailed;
             }
+            var outcome = merge.Added > 0 ? BucketOutcome.Archived : BucketOutcome.AlreadyArchived;
             blocksVerified.Inc();
 
             await db.StringSetAsync(markerKey, $"archived:{merged.Count}:{Iso()}").ConfigureAwait(false);
@@ -401,6 +440,12 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
             {
                 await db.StringSetAsync(markerKey, $"deleted:0:{Iso()}").ConfigureAwait(false);
                 return BucketOutcome.Deleted;
+            }
+            var hotConflicts = merge.Conflicts.Intersect(hot).Count();
+            if (hotConflicts > 0)
+            {
+                logger.LogWarning("Archive: keeping hot partitions of {Product} bucket {Bucket}, {Count} rows differ from the archive.", productId, bucketId, hotConflicts);
+                return outcome;
             }
             if (!TryReserveDelete(options.MaxDeletesPerSweep))
                 return outcome;
@@ -493,11 +538,10 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
 
         /// <summary>
         /// Drop the legacy <c>QuickStatusMin</c> table iff <c>HISTORY_ARCHIVE:DROP_LEGACY_TABLE=true</c>,
-        /// a complete sweep has been recorded (<c>sweep_complete</c>) and it has not been dropped before.
-        /// <see cref="BazaarService.LoadMinuteHistory"/> reads the same flag and skips the legacy
-        /// fallback query when set so a dropped table does not cause read failures.
+        /// a complete sweep has been recorded (<c>sweep_complete</c>), it has not been dropped before and
+        /// <see cref="LegacyTableAudit"/> proves that the archive holds every row. Readers notice the drop on their own.
         /// </summary>
-        private async Task MaybeDropLegacyTableAsync(CancellationToken cancellationToken)
+        internal async Task MaybeDropLegacyTableAsync(CancellationToken cancellationToken)
         {
             if (!ConfigBool("HISTORY_ARCHIVE:DROP_LEGACY_TABLE"))
                 return;
@@ -509,10 +553,18 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
                 logger.LogWarning("HISTORY_ARCHIVE:DROP_LEGACY_TABLE=true but no complete archive sweep is recorded ({Key}); not dropping the legacy table.", SweepCompleteKey);
                 return;
             }
-            logger.LogWarning("HISTORY_ARCHIVE:DROP_LEGACY_TABLE=true and no prior drop marker; dropping legacy table QuickStatusMin now.");
             try
             {
-                await bazaar.Session.ExecuteAsync(new SimpleStatement("DROP TABLE IF EXISTS QuickStatusMin")).ConfigureAwait(false);
+                var obstacle = await legacyAudit.FindDropObstacleAsync(cancellationToken).ConfigureAwait(false);
+                if (obstacle != null)
+                {
+                    logger.LogWarning("HISTORY_ARCHIVE:DROP_LEGACY_TABLE=true but {Obstacle}; not dropping the legacy table.", obstacle);
+                    return;
+                }
+                logger.LogWarning("HISTORY_ARCHIVE:DROP_LEGACY_TABLE=true and the archive is complete; dropping legacy table QuickStatusMin now.");
+                // the automatic snapshot of a big table can outlast the default client timeout
+                var drop = new SimpleStatement("DROP TABLE IF EXISTS QuickStatusMin").SetReadTimeoutMillis(5 * 60 * 1000);
+                await bazaar.Session.ExecuteAsync(drop).ConfigureAwait(false);
                 await db.StringSetAsync(LegacyDroppedMarker, DateTime.UtcNow.ToString("O")).ConfigureAwait(false);
                 logger.LogWarning("Legacy table QuickStatusMin dropped successfully.");
             }

@@ -51,6 +51,9 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
         /// <inheritdoc/>
         public bool IsEnabled => enabled;
 
+        /// <inheritdoc/>
+        public string Location { get; }
+
         /// <summary>DI constructor; pulls S3 config from <c>S3:*</c> keys.</summary>
         public S3BlobHistoryStore(IConfiguration config, ILogger<S3BlobHistoryStore> logger)
         {
@@ -91,6 +94,7 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
 
             this.client = new AmazonS3Client(new BasicAWSCredentials(accessKey, secretKey), s3Config);
             this.enabled = true;
+            Location = $"{endpoint ?? region}/{bucket}/{KeyPrefix}";
             logger.LogInformation("S3 cold-tier enabled: bucket={Bucket} endpoint={Endpoint} pathStyle={PathStyle}", bucket, endpoint ?? "(aws default)", pathStyle);
         }
 
@@ -164,6 +168,7 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
                 blobReadBytes.Observe(response.ContentLength);
                 buffered.Position = 0;
                 var block = MessagePackSerializer.Deserialize<ArchivedMinuteBlock>(buffered, cancellationToken: cancellationToken);
+                block.ETag = response.ETag;
                 CacheBlock(cacheKey, block, response.ContentLength);
                 blobReadHits.Inc();
                 return block;
@@ -182,7 +187,7 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
         }
 
         /// <inheritdoc/>
-        public async Task WriteBlobAsync(ArchivedMinuteBlock block, CancellationToken cancellationToken = default)
+        public async Task<bool> WriteBlobAsync(ArchivedMinuteBlock block, CancellationToken cancellationToken = default)
         {
             if (!enabled)
                 throw new InvalidOperationException("S3 cold-tier is not enabled");
@@ -202,13 +207,15 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
             try
             {
                 using var ms = new MemoryStream(payload, writable: false);
-                await client.PutObjectAsync(new PutObjectRequest
+                var response = await client.PutObjectAsync(new PutObjectRequest
                 {
                     BucketName = bucket,
                     Key = KeyFor(block.ProductId, block.BucketId),
                     InputStream = ms,
                     AutoCloseStream = false,
                     ContentType = ContentType,
+                    IfMatch = block.ETag,
+                    IfNoneMatch = block.ETag == null ? "*" : null,
                     // R2 and some other S3-compatible providers reject chunked SigV4 payload
                     // signing. We sign headers but not the body; integrity is still covered
                     // by HTTPS-in-transit and an optional Content-MD5 check (omitted to keep
@@ -217,7 +224,13 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
                 }, cancellationToken).ConfigureAwait(false);
                 blobWrites.Inc();
                 blobWriteBytes.Observe(payload.Length);
+                block.ETag = response.ETag;
                 CacheBlock("blob:" + block.ProductId + ":" + block.BucketId, block, payload.Length);
+                return true;
+            }
+            catch (AmazonS3Exception ex) when (ex.StatusCode is HttpStatusCode.PreconditionFailed or HttpStatusCode.Conflict)
+            {
+                return false;
             }
             catch (Exception ex)
             {
@@ -228,22 +241,22 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
         }
 
         /// <inheritdoc/>
-        public async Task<bool> BlobExistsAsync(string productId, int bucketId, CancellationToken cancellationToken = default)
+        public async Task<string> ReadETagAsync(string productId, int bucketId, CancellationToken cancellationToken = default)
         {
             if (!enabled)
-                return false;
+                return null;
             try
             {
-                await client.GetObjectMetadataAsync(new GetObjectMetadataRequest
+                var metadata = await client.GetObjectMetadataAsync(new GetObjectMetadataRequest
                 {
                     BucketName = bucket,
                     Key = KeyFor(productId, bucketId),
                 }, cancellationToken).ConfigureAwait(false);
-                return true;
+                return metadata.ETag;
             }
             catch (AmazonS3Exception ex) when (ex.StatusCode == HttpStatusCode.NotFound)
             {
-                return false;
+                return null;
             }
         }
 

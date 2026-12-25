@@ -11,6 +11,29 @@ This project should be deployed within a container.
 There are currently no configuration options.
 `CASSANDRA:HOSTS` can be a comma seperated list of ip/dns names
 
+## Dropping the legacy table QuickStatusMin
+
+The audit compares every row of the old table with the S3 archive and adds the missing ones. The table is only
+dropped after a complete audit that still matches the archive.
+
+1. Set `HISTORY_ARCHIVE__DELETE_ARCHIVED=false` and wait until no older version of this service is running, because
+   older versions overwrite archive blobs without checking for changes. Then deploy this version.
+2. Set `HISTORY_ARCHIVE__LEGACY_AUDIT_ENABLED=true`. The audit runs between two archive sweeps and continues after a
+   restart. `HISTORY_ARCHIVE__LEGACY_AUDIT_PARTITION_PAUSE_MS` (default 500) slows it down. It reads from all replicas,
+   so ranges fail and are repeated while a database node is down.
+3. Check the progress in the log (`Legacy audit: 700 of 1024 token ranges are clean`) or in Redis:
+   `HLEN bazaar_archive:legacy_audit`. It is finished once `HGET bazaar_archive:legacy_audit completed` returns a time.
+4. At least two hours later set `HISTORY_ARCHIVE__DROP_LEGACY_TABLE=true`. The proof is checked once at the start of the
+   service; if it is not sufficient the table stays and the log says why. Readers notice the drop on their own.
+5. Run `nodetool clearsnapshot` for the table on every node; the drop leaves a snapshot that still uses the disk space.
+
+Unresolved rows (`are archived with other values` in the log) have the same product and time as an archived row but
+other values. Nothing is overwritten and the audit does not complete until somebody decides which values are right.
+Rows that are too recent also keep their range open; they are checked again later.
+
+If an older version ran again after the audit (rollback) or the log says that a blob changed, delete the one key
+`bazaar_archive:legacy_audit`. The audit then starts from the beginning.
+
 ## Research exports (internal, read-only)
 
 - `GET api/Bazaar/{itemId}/depth/export?start&end&levels=10` streams `depth-compact-v1`

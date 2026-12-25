@@ -98,7 +98,7 @@ public class HistoryArchiveServiceTests
                 if (writeThrows)
                     throw new InvalidOperationException("write failed");
                 blobs[b.BucketId] = RoundTrip(b);
-                return Task.CompletedTask;
+                return Task.FromResult(true);
             });
         store.Setup(s => s.ReadBlobUncachedAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
             .Returns<string, int, CancellationToken>((p, b, _) =>
@@ -351,7 +351,8 @@ public class HistoryArchiveServiceTests
     public async Task ProcessBucket_RewritesV1Blob()
     {
         var rows = Rows(Bucket);
-        service.Hot[Bucket] = rows;
+        // v1 kept whole seconds only
+        service.Hot[Bucket] = Rows(Bucket).Select(r => { r.TimeStamp = r.TimeStamp.AddMilliseconds(100); return r; }).ToList();
         var v1 = ArchivedMinuteBlock.FromRows(Product, Bucket, rows);
         v1.FormatVersion = 1;
         v1.SerialisedBuyOrders = null;
@@ -364,6 +365,18 @@ public class HistoryArchiveServiceTests
         Assert.That(events, Does.Contain("write"));
         Assert.That(blobs[Bucket].FormatVersion, Is.EqualTo(2));
         Assert.That(blobs[Bucket].SerialisedBuyOrders, Is.Not.Null);
+    }
+
+    [Test]
+    public async Task ProcessBucket_KeepsHotRows_WhenTheBlobHasOtherValuesForTheirTime()
+    {
+        var archived = Rows(Bucket);
+        archived[1].BuyVolume = 5;
+        blobs[Bucket] = ArchivedMinuteBlock.FromRows(Product, Bucket, archived);
+        service.Hot[Bucket] = Rows(Bucket);
+        await service.Process(Bucket, EligibleNow(Bucket), Options(), db.Object);
+        Assert.That(events, Does.Not.Contain("delete"));
+        Assert.That(blobs[Bucket].BuyVolume[1], Is.EqualTo(5));
     }
 
     [Test]
@@ -496,7 +509,7 @@ public class HistoryArchiveServiceTests
             var m = new Mock<IBlobHistoryStore>();
             m.SetupGet(x => x.IsEnabled).Returns(true);
             m.Setup(x => x.WriteBlobAsync(It.IsAny<ArchivedMinuteBlock>(), It.IsAny<CancellationToken>()))
-                .Returns<ArchivedMinuteBlock, CancellationToken>((b, _) => { blobs[b.ProductId + ":" + b.BucketId] = RoundTrip(b); return Task.CompletedTask; });
+                .Returns<ArchivedMinuteBlock, CancellationToken>((b, _) => { blobs[b.ProductId + ":" + b.BucketId] = RoundTrip(b); return Task.FromResult(true); });
             m.Setup(x => x.ReadBlobUncachedAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
                 .Returns<string, int, CancellationToken>((p, b, _) => Task.FromResult(blobs.TryGetValue(p + ":" + b, out var blob) ? RoundTrip(blob) : null));
             return m.Object;

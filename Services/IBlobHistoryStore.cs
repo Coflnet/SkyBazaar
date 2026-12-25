@@ -25,10 +25,16 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
         /// </summary>
         Task<ArchivedMinuteBlock> ReadBlobUncachedAsync(string productId, int bucketId, CancellationToken cancellationToken = default);
 
-        /// <summary>Write (or overwrite) the archive block for (productId, bucketId).</summary>
-        Task WriteBlobAsync(ArchivedMinuteBlock block, CancellationToken cancellationToken = default);
+        /// <summary>
+        /// Write the archive block for (productId, bucketId) if the stored blob still has the version <see cref="ArchivedMinuteBlock.ETag"/>
+        /// (null: does not exist yet). Returns false without writing if another writer was faster.
+        /// </summary>
+        Task<bool> WriteBlobAsync(ArchivedMinuteBlock block, CancellationToken cancellationToken = default);
 
-        /// <summary>True if the blob for (productId, bucketId) already exists in cold storage.</summary>
-        Task<bool> BlobExistsAsync(string productId, int bucketId, CancellationToken cancellationToken = default);
+        /// <summary>Where the blobs are stored; another value means another archive.</summary>
+        string Location { get; }
+
+        /// <summary>Current version of the stored blob, null if it does not exist.</summary>
+        Task<string> ReadETagAsync(string productId, int bucketId, CancellationToken cancellationToken = default);
     }
 }
