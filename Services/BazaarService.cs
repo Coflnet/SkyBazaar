@@ -1113,11 +1113,13 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
                     consistency, productId, start, end)).ConfigureAwait(false);
             if (tableName == TABLE_NAME_MINUTES)
                 return await LoadMinuteHistory(session, productId, start, end, count, consistency).ConfigureAwait(false);
-            var quarterId = SplitAggregatedQuickStatus.GetQuarterId(end);
-            var loadedFlip = await mapper.FetchAsync<SplitAggregatedQuickStatus>(CreateReadCql("SELECT * FROM " + tableName
-                    + " where ProductId = ? and TimeStamp > ? and TimeStamp <= ? and QuaterId = ? Order by Timestamp DESC LIMIT " + count,
-                    consistency, productId, start, end, quarterId)).ConfigureAwait(false);
-            return loadedFlip.ToList();
+            var results = new List<SplitAggregatedQuickStatus>();
+            // GetQuarterIdsDescending skips a partition that starts exactly at end, but 2-hour rows are stored at exactly such times
+            for (var quarterId = SplitAggregatedQuickStatus.GetQuarterId(end); quarterId >= SplitAggregatedQuickStatus.GetQuarterId(start) && results.Count < count; quarterId--)
+                results.AddRange(await mapper.FetchAsync<SplitAggregatedQuickStatus>(CreateReadCql("SELECT * FROM " + tableName
+                    + " where ProductId = ? and TimeStamp > ? and TimeStamp <= ? and QuaterId = ? Order by Timestamp DESC LIMIT " + (count - results.Count),
+                    consistency, productId, start, end, quarterId)).ConfigureAwait(false));
+            return results;
         }
 
         private const int DEPTH_EXPORT_PAGE_SIZE = 1000;
