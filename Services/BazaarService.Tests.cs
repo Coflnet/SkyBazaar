@@ -1,7 +1,13 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading.Tasks;
+using Cassandra;
+using Coflnet.Sky.Core;
 using Coflnet.Sky.SkyBazaar.Models;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging.Abstractions;
+using Moq;
 using NUnit.Framework;
 
 namespace Coflnet.Sky.SkyAuctionTracker.Services;
@@ -93,5 +99,50 @@ public class BazaarServiceTests
         var old = BazaarService.GetTable(now.AddDays(-30), now.AddDays(-30).AddMinutes(30), now);
         Assert.That(recent, Is.EqualTo("QuickStatusSeconds"));
         Assert.That(old, Is.EqualTo("QuickStatusMin15Day"));
+    }
+
+    private sealed class Query(RowSet rows) : BoundStatement { public readonly RowSet Rows = rows; }
+
+    /// <summary>The 2-hour table with a row at every even hour. Like in the database a query only finds rows of the partition it names.</summary>
+    private static Mock<ISession> TwoHourTable()
+    {
+        var columns = new[] { new CqlColumn { Name = "timestamp", Type = typeof(DateTime) } };
+        RowSet Find(DateTime start, DateTime end, short partition, int limit)
+        {
+            var rows = Enumerable.Range(0, 100).Select(i => end.RoundDown(TimeSpan.FromHours(2)).AddHours(-2 * i))
+                .Where(t => t > start && SplitAggregatedQuickStatus.GetQuarterId(t) == partition).Take(limit)
+                .Select(t => Mock.Of<Row>(r => r.GetValue<DateTime>(0) == t));
+            return Mock.Of<RowSet>(s => s.Columns == columns && s.GetEnumerator() == rows.GetEnumerator());
+        }
+        var session = new Mock<ISession>();
+        session.SetupGet(s => s.Cluster).Returns(Cluster.Builder().AddContactPoint("127.0.0.1").Build()); // only for the options, it is never connected
+        session.Setup(s => s.PrepareAsync(It.IsAny<string>())).ReturnsAsync((string cql) =>
+        {
+            var statement = new Mock<PreparedStatement>();
+            statement.Setup(p => p.Bind(It.IsAny<object[]>())).Returns((object[] values) =>
+                new Query(Find((DateTime)values[1], (DateTime)values[2], (short)values[3], int.Parse(cql.Split(' ')[^1]))));
+            return statement.Object;
+        });
+        session.Setup(s => s.ExecuteAsync(It.IsAny<IStatement>())).ReturnsAsync((IStatement query) => ((Query)query).Rows);
+        return session;
+    }
+
+    /// <summary>
+    /// A new 90-day partition started on 2026-08-27. Only the one of the end was read,
+    /// so for a week after that day the week view had no point before it
+    /// </summary>
+    [TestCase("2026-08-26T23:00", 2000, 84, 1)]
+    [TestCase("2026-08-28T09:30", 2000, 84, 2)]
+    [TestCase("2026-08-27T00:00", 2000, 84, 2)] // the newest point is the first one of the new partition
+    [TestCase("2026-08-27T09:30", 10, 10, 2)]
+    [TestCase("2026-08-28T09:30", 10, 10, 1)]
+    public async Task GetStatus_Week_HasNoGapAtPartitionBoundary(DateTime end, int limit, int points, int queries)
+    {
+        var session = TwoHourTable();
+        var service = new BazaarService(new ConfigurationBuilder().Build(), NullLogger<BazaarService>.Instance, session.Object);
+        var rows = await service.GetStatus("BURROWING_SPORES", end.AddDays(-7), end, limit);
+        var newest = end.RoundDown(TimeSpan.FromHours(2));
+        Assert.That(rows.Select(r => r.TimeStamp), Is.EqualTo(Enumerable.Range(0, points).Select(i => newest.AddHours(-2 * i))));
+        session.Verify(s => s.ExecuteAsync(It.IsAny<IStatement>()), Times.Exactly(queries));
     }
 }
