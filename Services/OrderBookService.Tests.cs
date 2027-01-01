@@ -2112,14 +2112,51 @@ public class OrderBookServiceTests
         Assert.That(saved.IsEstimate, Is.False);
     }
 
+    /// <summary>
+    /// Report a27df8: another seller shared the price level (29 items in 2 orders), so the level was larger than the
+    /// order and the still open offer was announced as filled.
+    /// </summary>
     [Test]
-    public async Task SellOrderPassedByLargerLevelNearItsPriceIsStillConfirmedFilled()
+    public async Task SellOrderSharingItsLevelWithOthersIsNotConfirmedFilled()
     {
         var time = DateTime.UtcNow.AddSeconds(-8);
-        await orderBookService.AddOrder(new() { UserId = "larger", ItemId = "BADGER", Amount = 6, PricePerUnit = 674713.5, IsSell = true, Timestamp = time });
+        await orderBookService.AddOrder(new() { UserId = "shared", ItemId = "TUNGSTEN_PLATE", Amount = 1, PricePerUnit = 14035772.4, IsSell = true, Timestamp = time });
+        await orderBookService.UpdateOrderBook(new() { ItemTag = "TUNGSTEN_PLATE", Timestamp = time.AddSeconds(2),
+            SellOrders = new() { new() { PricePerUnit = 14035772.8, Amount = 29 } } });
+        var saved = orderBookService.GetUserOrders("shared").Single();
+        Assert.That(saved.Filled == saved.Amount && saved.IsEstimate == false, Is.False);
+    }
+
+    /// <summary>Hypixel sends the number of orders per level, each holds at least one item. The player's holds 6.</summary>
+    [TestCase(true, 40, 1, true)]
+    [TestCase(true, 40, 2, false)]
+    [TestCase(true, 7, 3, true)]
+    [TestCase(true, 8, 3, false)]
+    [TestCase(false, 40, 1, true)]
+    [TestCase(false, 40, 2, false)]
+    public async Task OrderNextToLargerLevelIsConfirmedOnlyIfItCannotBePartOfIt(bool isSell, int amount, int orders, bool confirmed)
+    {
+        var time = DateTime.UtcNow.AddSeconds(-8);
+        var level = isSell ? 674713.6 : 674713.4;
+        await orderBookService.AddOrder(new() { UserId = "single", ItemId = "BADGER", Amount = 6, PricePerUnit = 674713.5, IsSell = isSell, Timestamp = time });
+        await orderBookService.BazaarPull(new() { Timestamp = time.AddSeconds(2), Products = new() { new() { ProductId = "BADGER",
+            BuySummery = isSell ? new() { new() { PricePerUnit = level, Amount = amount, Orders = (short)orders } } : new(),
+            SellSummary = isSell ? new() : new() { new() { PricePerUnit = level, Amount = amount, Orders = (short)orders } } } } });
+        Assert.That(orderBookService.GetUserOrders("single").Single().IsEstimate == false, Is.EqualTo(confirmed));
+    }
+
+    [Test]
+    public async Task SellOrderHeldBackBySharedLevelIsConfirmedOnceThePriceMovesOn()
+    {
+        var time = DateTime.UtcNow.AddSeconds(-8);
+        await orderBookService.AddOrder(new() { UserId = "later", ItemId = "BADGER", Amount = 6, PricePerUnit = 674713.5, IsSell = true, Timestamp = time });
         await orderBookService.UpdateOrderBook(new() { ItemTag = "BADGER", Timestamp = time.AddSeconds(2),
             SellOrders = new() { new() { PricePerUnit = 674713.6, Amount = 40 } } });
-        var saved = orderBookService.GetUserOrders("larger").Single();
+        Assert.That(orderBookService.GetUserOrders("later").Single().IsEstimate, Is.Not.False);
+        await orderBookService.UpdateOrderBook(new() { ItemTag = "BADGER", Timestamp = time.AddSeconds(4),
+            SellOrders = new() { new() { PricePerUnit = 674720.0, Amount = 40 } } });
+        var saved = orderBookService.GetUserOrders("later").Single();
+        Assert.That(saved.Filled, Is.EqualTo(saved.Amount));
         Assert.That(saved.IsEstimate, Is.False);
     }
 
